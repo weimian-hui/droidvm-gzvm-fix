@@ -1,0 +1,15 @@
+diff --git a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/VMHypervisor.java b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/VMHypervisor.java
+index 88acb95..133351d 100644
+--- a/app/src/main/java/cn/classfun/droidvm/lib/store/vm/VMHypervisor.java
++++ b/app/src/main/java/cn/classfun/droidvm/lib/store/vm/VMHypervisor.java
+@@ -49,7 +49,9 @@ public enum VMHypervisor implements StringEnum {
+     }
+ 
+     public boolean isSupported() {
+-        return devicePath == null || shellCheckExists(devicePath);
++        return devicePath == null
++            || new java.io.File(devicePath).exists()
++            || shellCheckExists(devicePath);
+     }
+ 
+     public static boolean isBackendSupported(VMBackend backend, VMHypervisor hypervisor) {
