@@ -1,0 +1,204 @@
+name: Build DroidVM (QEMU + gzvm)
+
+# Builds DroidVM from upstream with:
+#  - the gzvm detection fix (File.exists for /dev/gzvm)
+#  - QEMU + GenieZone enabled (isBackendSupported + daemon -accel gzvm)
+#  - a qemu-gzvm standalone binary packaged under usr/gzvm/ in the prebuilt
+#    tar.xz, so QEMU can run Windows on Dimensity 9400+ (/dev/gzvm).
+# The qemu-gzvm binary is built from source (AnyLaySys/qemu-gzvm) in this
+# workflow; the stock QEMU binary is left untouched for KVM/Gunyah/TCG.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'droidvm-qemu-gzvm-app.patch'
+      - 'droidvm-qemu-gzvm-daemon.patch'
+      - '.github/workflows/build-gzvm-qemu.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: droidvm-gzvm-qemu
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DROIDVM_PREBUILT_COMPRESSION_LEVEL: "9"
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout DroidVM upstream
+        uses: actions/checkout@v4
+        with:
+          repository: Droid-VM/DroidVM
+          path: droidvm
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Apply patches
+        run: |
+          set -euo pipefail
+          cd droidvm
+          git apply ../droidvm-gzvm-fix.patch
+          git apply ../droidvm-qemu-gzvm-app.patch
+          cd daemon
+          git apply ../../droidvm-qemu-gzvm-daemon.patch
+          cd ..
+          git diff --stat
+          echo "--- Java: GENIEZONE in QEMU case ---"
+          grep -n -A6 "case QEMU" app/src/main/java/cn/classfun/droidvm/lib/store/vm/VMHypervisor.java
+          echo "--- Daemon: gzvm binary + accel ---"
+          grep -n "gzvm\|GENIEZONE" daemon/vm/qemu_command.cpp
+
+      - name: Install qemu-gzvm build tools + NDK r30-beta2
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake curl git make meson ninja-build patchelf perl \
+            pkg-config python3 tar gcc unzip xz-utils
+          curl -L --fail --retry 3 -o /tmp/android-ndk-r30-beta2-linux.zip \
+            https://dl.google.com/android/repository/android-ndk-r30-beta2-linux.zip
+          unzip -q /tmp/android-ndk-r30-beta2-linux.zip -d "$HOME"
+          ls "$HOME/android-ndk-r30-beta2/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android36-clang"
+          rm /tmp/android-ndk-r30-beta2-linux.zip
+
+      - name: Build qemu-gzvm
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$HOME/android-ndk-r30-beta2"
+          git clone --depth 1 https://github.com/AnyLaySys/qemu-gzvm.git qemu-gzvm
+          # build.sh needs an ALS tree only for the JNI lib output; a dummy
+          # directory with app/src/main satisfies its check.
+          mkdir -p als-dummy/app/src/main
+          cd qemu-gzvm
+          alsDir="$GITHUB_WORKSPACE/als-dummy" bash build.sh
+          echo "--- qemu-gzvm output ---"
+          ls -l build/out/qemu-gzvm/
+          ls -l build/out/qemu-gzvm/lib/
+          file build/out/qemu-gzvm/qemu-system-aarch64
+          # The binary must advertise the gzvm accelerator.
+          strings build/out/qemu-gzvm/qemu-system-aarch64 | grep -m1 -E "^gzvm$"
+
+      - name: Package gzvm QEMU into prebuilt tar.xz
+        run: |
+          set -euo pipefail
+          prebuilt="droidvm/app/src/main/assets/prebuilts"
+          rm -rf prebuilt-work && mkdir -p prebuilt-work
+          tar -xf "$prebuilt/prebuilt-arm64-v8a.tar.xz" -C prebuilt-work
+          # Add the qemu-gzvm binary + its runtime libs under usr/gzvm/.
+          mkdir -p prebuilt-work/usr/gzvm
+          cp qemu-gzvm/build/out/qemu-gzvm/qemu-system-aarch64 prebuilt-work/usr/gzvm/qemu-system-aarch64
+          cp -r qemu-gzvm/build/out/qemu-gzvm/lib prebuilt-work/usr/gzvm/lib
+          chmod +x prebuilt-work/usr/gzvm/qemu-system-aarch64
+          # Force DT_RPATH (not RUNPATH) so the gzvm binary finds its own libs
+          # in usr/gzvm/lib before the daemon's LD_LIBRARY_PATH (usr/lib/).
+          patchelf --force-rpath --set-rpath '$ORIGIN/lib' prebuilt-work/usr/gzvm/qemu-system-aarch64
+          "$HOME/android-ndk-r30-beta2/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d prebuilt-work/usr/gzvm/qemu-system-aarch64 | grep -i "rpath\|runpath\|needed" | head -20
+          # Repack as USTAR (the app's minimal tar reader) and recompress.
+          cd prebuilt-work
+          tar --format=ustar -cf - usr bin | xz -9 -T0 > "../$prebuilt/prebuilt-arm64-v8a.tar.xz"
+          cd ..
+          ls -l "$prebuilt/prebuilt-arm64-v8a.tar.xz"
+          tar -tf "$prebuilt/prebuilt-arm64-v8a.tar.xz" | grep "^usr/gzvm/" | head -30
+          # Update the .json manifest with the new files' sha256 so the app's
+          # prebuilt verification (needsExtractPrebuilt) accepts them.
+          python3 - <<'PY'
+          import hashlib, json, os
+          manifest_path = "droidvm/app/src/main/assets/prebuilts/prebuilt-arm64-v8a.json"
+          with open(manifest_path) as f:
+              manifest = json.load(f)
+          new_files = []
+          for root, dirs, files in os.walk("prebuilt-work/usr/gzvm"):
+              for fn in files:
+                  p = os.path.join(root, fn)
+                  new_files.append(os.path.relpath(p, "prebuilt-work"))
+          for rel in sorted(new_files):
+              p = os.path.join("prebuilt-work", rel)
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              manifest["hash"].append({"file": rel, "source": "prebuilt", "sha256": h.hexdigest()})
+              print("added", rel, h.hexdigest()[:16])
+          with open(manifest_path, "w") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print("manifest entries:", len(manifest["hash"]))
+          PY
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # 36.0.0 signs the release APK; 34.0.0 is the aidl droidvmd needs.
+          packages: build-tools;36.0.0 build-tools;34.0.0
+
+      # The APK embeds the WebUI, and npm ci --engine-strict accepts only the Node
+      # major webui/.node-version names. Python fetches the pinned libwebsockets.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: droidvm/webui/.node-version
+          cache: npm
+          cache-dependency-path: droidvm/webui/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x droidvm/gradlew
+
+      - name: Build debug APK
+        working-directory: droidvm
+        run: ./gradlew assembleDebug
+
+      - name: Stage APK
+        id: stage
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          sha="$(git -C droidvm rev-parse --short HEAD)"
+          apk="release/DroidVM-gzvm-qemu-${sha}.apk"
+          cp droidvm/app/build/outputs/apk/debug/*.apk "$apk"
+          ls -l release/
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidVM-gzvm-qemu
+          path: release/*.apk
+          if-no-files-found: error
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK: ${{ steps.stage.outputs.apk }}
+          SHA: ${{ steps.stage.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh release delete gzvm-qemu --yes --cleanup-tag 2>/dev/null || true
+          git push origin :refs/tags/gzvm-qemu 2>/dev/null || true
+          gh release create gzvm-qemu "$APK" \
+            --prerelease \
+            --title "DroidVM QEMU + gzvm (${SHA})" \
+            --notes "DroidVM built from upstream Droid-VM/DroidVM @ ${SHA} with QEMU + MediaTek GenieZone (gzvm) support, using a qemu-gzvm standalone binary packaged under usr/gzvm/. Lets QEMU run Windows on Dimensity 9400+ (/dev/gzvm), e.g. vivo X200s. Debug-signed: uninstall the official DroidVM first, then install this APK. Activate temporary KernelSU root before opening DroidVM and grant root when asked. In VM creation choose backend QEMU, hypervisor GenieZone, RAM 4096 MiB, CPU 4. Windows still needs UEFI + the virtio-driver ISO setup."
