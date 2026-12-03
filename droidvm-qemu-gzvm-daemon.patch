@@ -1,0 +1,25 @@
+diff --git a/vm/qemu_command.cpp b/vm/qemu_command.cpp
+--- a/vm/qemu_command.cpp
++++ b/vm/qemu_command.cpp
+@@ -187,14 +187,20 @@ struct Builder {
+         const auto& name = member(item, "name");
+         if (!name.isString()) throw std::invalid_argument("VM name is not a string");
+         const auto root = data_dir(host);
+-        add({path_join(root, "usr", "bin", "qemu-system-aarch64"), "-name", name.asString(), "-L", path_join(root, "usr", "share", "qemu")});
+         const auto hypervisor = resolve_hypervisor(item, host, Backend::qemu);
+         if (!hypervisor) throw std::runtime_error("No supported hypervisor found for QEMU backend");
++        // GenieZone uses the qemu-gzvm build, kept under usr/gzvm/ so the stock
++        // QEMU binary (KVM/Gunyah/TCG) keeps working untouched.
++        const auto qemu_binary = *hypervisor == "GENIEZONE"
++            ? path_join(root, "usr", "gzvm", "qemu-system-aarch64")
++            : path_join(root, "usr", "bin", "qemu-system-aarch64");
++        add({qemu_binary, "-name", name.asString(), "-L", path_join(root, "usr", "share", "qemu")});
+         args.push_back("-accel");
+         std::string def_protected = "PROTECTED_NORMAL";
+         if (*hypervisor == "KVM") args.push_back("kvm");
+         else if (*hypervisor == "GUNYAH") {
+             args.push_back("gunyah");
+             def_protected = "PROTECTED_WITHOUT_FIRMWARE";
++        } else if (*hypervisor == "GENIEZONE") args.push_back("gzvm");
+         } else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
+         else throw std::invalid_argument("Unsupported hypervisor: " + *hypervisor);
