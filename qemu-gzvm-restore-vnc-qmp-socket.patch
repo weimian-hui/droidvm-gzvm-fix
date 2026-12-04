@@ -294,6 +294,58 @@
 #  when: sasl, and the NDK build env has no libsasl2 so vnc_sasl
 #  auto-disables (it was not among run #13's failed targets either).
 #  Earlier fixes preserved.
+#
+# Run #14 fixes (2026-12-04, link [617/620] — duplicate symbol: qcrypto_*):
+#  All compilation passed; the failure is at LINK time (ld.lld, libqemu-gzvm.so).
+#  20 "duplicate symbol: qcrypto" errors, all the same pattern: the real
+#  implementation in libcrypto.a vs the fork's stubs/crypto-stub.c.o in
+#  libqemuutil.a — 12 TLS-session functions (tlssession.c) and 8 hash
+#  functions (hash.c/hash-glib.c). lld stops after 20 errors, so more
+#  duplicates were hiding behind the limit (see below).
+#  Root cause: the fork deleted all of crypto/ and wrote its own
+#  stubs/crypto-stub.c ("Crypto stubs for the trimmed system emulator",
+#  AnyLaySys 2026) defining stub implementations of the whole crypto API.
+#  The restore brought back the real crypto, so the stub's definitions now
+#  collide. Upstream v10.0.0 has NO crypto-stub.c at all (verified:
+#  stubs/meson.build has no "crypto" reference); upstream always builds
+#  the real crypto, so the upstream-consistent fix is to stop compiling
+#  the stub and provide the one function the stub uniquely supplied.
+#  - stubs/meson.build: removed the unconditional
+#    "stub_ss.add(files('crypto-stub.c'))" line (fw_cfg.c stays, guarded
+#    by have_system exactly as upstream). The file stubs/crypto-stub.c
+#    is left in the tree, uncompiled — NOT deleted.
+#  - crypto/init.c: restored verbatim from upstream v10.0.0 (68 lines).
+#    It defines qcrypto_init (called by system/runstate.c:789), which
+#    was the stub's only function still needed. With no GNUTLS/GCRYPT
+#    in this build both #ifdef blocks compile out, so qcrypto_init just
+#    calls qcrypto_random_init (real, from random-platform.c).
+#  - crypto/meson.build: added 'init.c' to crypto_ss (upstream position
+#    is util_ss, but util_ss is already frozen (apply({})) before
+#    subdir('crypto') in the fork — same constraint as the run #5 fix).
+#    ALSO fixed a latent truncation in this hunk: it ended mid-comment
+#    ("# NOTE: upstream adds this file to util_ss, but in this fork
+#    util_ss has", no trailing newline) and never added
+#    random-platform.c to any build list, so qcrypto_random_init /
+#    qcrypto_random_bytes were silently coming from the stub. The file
+#    now adds 'random-platform.c' to crypto_ss too, with a complete
+#    NOTE explaining the util_ss constraint.
+#  Systematic stub audit: the fork's stubs/ has only crypto-stub.c and
+#  fw_cfg.c (guarded by have_system, as upstream — no collision).
+#  Patch-added stubs checked: ui/vnc-stubs.c is only compiled when vnc
+#  is disabled (when: vnc, if_false:) and vnc is enabled, so it is not
+#  compiled; crypto/pbkdf-stub.c is the upstream no-backend fallback
+#  and no real pbkdf.c is restored, so no collision; ui/console-vc-stubs.c
+#  defines only qemu_text_console_* / qemu_console_early_init, which
+#  nothing else defines (only call sites in ui/console.c, system/vl.c).
+#  A textual duplicate-symbol scan over the whole patched tree (all .c
+#  files, patch-touched vs the rest) found no other real overlap:
+#  the secret.c/secret_common.c hits are static functions, and the
+#  G_GNUC_PRINTF / QTAILQ_HEAD / type_init / register_types hits are
+#  macros. The 29 colliding functions (12 TLS + 2 random + 15 hash)
+#  are all resolved by removing the stub: the stub's remaining
+#  functions (14 qcrypto_block_* + qcrypto_get_x509_cert_fingerprint)
+#  are called by nothing in the tree, so losing them is safe.
+#  Earlier fixes preserved.
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
 index 0000000..f2b7fbe
@@ -5561,12 +5613,86 @@ index 0000000..f339596
 +#endif
 +
 +#endif
+diff --git a/crypto/init.c b/crypto/init.c
+new file mode 100644
+index 0000000..674d237
+--- /dev/null
++++ b/crypto/init.c
+@@ -0,0 +1,68 @@
++/*
++ * QEMU Crypto initialization
++ *
++ * Copyright (c) 2015 Red Hat, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "qemu/osdep.h"
++#include "crypto/init.h"
++#include "qapi/error.h"
++#include "qemu/thread.h"
++
++#ifdef CONFIG_GNUTLS
++#include <gnutls/gnutls.h>
++#include <gnutls/crypto.h>
++#endif
++
++#ifdef CONFIG_GCRYPT
++#include <gcrypt.h>
++#endif
++
++#include "crypto/random.h"
++
++
++/*
++ * To debug GNUTLS see env vars listed in
++ * https://gnutls.org/manual/html_node/Debugging-and-auditing.html
++ */
++int qcrypto_init(Error **errp)
++{
++#ifdef CONFIG_GNUTLS
++    int ret;
++    ret = gnutls_global_init();
++    if (ret < 0) {
++        error_setg(errp,
++                   "Unable to initialize GNUTLS library: %s",
++                   gnutls_strerror(ret));
++        return -1;
++    }
++#endif
++
++#ifdef CONFIG_GCRYPT
++    if (!gcry_check_version(NULL)) {
++        error_setg(errp, "Unable to initialize gcrypt");
++        return -1;
++    }
++    gcry_control(GCRYCTL_INITIALIZATION_FINISHED, 0);
++#endif
++
++    if (qcrypto_random_init(errp) < 0) {
++        return -1;
++    }
++
++    return 0;
++}
 diff --git a/crypto/meson.build b/crypto/meson.build
 new file mode 100644
-index 0000000..1de0aa2
+index 0000000..d08f621
 --- /dev/null
 +++ b/crypto/meson.build
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,24 @@
 +crypto_ss.add(genh)
 +crypto_ss.add(files(
 +  'aes.c',
@@ -5575,7 +5701,9 @@ index 0000000..1de0aa2
 +  'hash-glib.c',
 +  'hmac.c',
 +  'hmac-glib.c',
++  'init.c',
 +  'pbkdf-stub.c',
++  'random-platform.c',
 +  'secret.c',
 +  'secret_common.c',
 +  'tlscreds.c',
@@ -5586,7 +5714,9 @@ index 0000000..1de0aa2
 +))
 +# Random bytes: no gcrypt/gnutls in this build, so use the platform provider
 +# (/dev/urandom / getrandom), matching upstream's no-backend default.
-+# NOTE: upstream adds this file to util_ss, but in this fork util_ss has
++# NOTE: upstream puts init.c and random-platform.c in util_ss, but in this
++# fork util_ss is already frozen (apply({})) before subdir('crypto'),
++# so both go in crypto_ss instead.
 diff --git a/crypto/pbkdf-stub.c b/crypto/pbkdf-stub.c
 new file mode 100644
 index 0000000..9f29d0e
@@ -30244,3 +30374,12 @@ index d18c609..49a27be 100755
    'input.c',
    'kbd-state.c',
    'keymaps.c',
+diff --git a/stubs/meson.build b/stubs/meson.build
+index 78344df..44b838c 100755
+--- a/stubs/meson.build
++++ b/stubs/meson.build
+@@ -1,4 +1,3 @@
+-stub_ss.add(files('crypto-stub.c'))
+ if have_system
+   stub_ss.add(files('fw_cfg.c'))
+ endif
