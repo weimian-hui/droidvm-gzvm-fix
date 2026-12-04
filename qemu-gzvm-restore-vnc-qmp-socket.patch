@@ -222,6 +222,78 @@
 #  QKeyCode (fork) all present; MouseInfo/query-mice are used by no
 #  restored file; SpiceInfo is only used inside #ifdef CONFIG_SPICE.
 #  Earlier fixes preserved.
+#
+#
+# Run #13 fixes (2026-12-04, ninja compile [457/619] — ui/vnc.c,
+# ui/vnc-jobs.c, ui/vnc-enc-zrle.c, ui/vnc-enc-tight.c):
+#  NOTE on the quoted job-log error: the lines quoted from run #13
+#  (vnc.c:1086 'type' undeclared, vnc.c:1088/1126/1149/1215
+#  qio_channel_websock_new_server undeclared) do NOT match the patch's
+#  restored ui/vnc.c (4312 lines; line 1086 is throttle code
+#  "bps = 4;", and the file contains no qio_channel_websock_new_server
+#  calls at all — those live in ui/vnc-ws.c:137 and
+#  chardev/char-socket.c:804, both of which #include
+#  "io/channel-websock.h"). The server constructor is NOT missing:
+#  it is declared in the restored include/io/channel-websock.h:88 and
+#  defined in the restored io/channel-websock.c:877, with no #ifdef
+#  guard. The job-log page could not be re-read (JS-loaded), so the
+#  quoted text is suspect. The errors below are the ones a local
+#  host-gcc -fsyntax-only check reproduces on the patched tree, and
+#  they fail exactly the same four targets run #13 listed.
+#  - QEMUPutLEDEntry unknown type (ui/vnc.h:157, struct VncDisplay
+#    field "QEMUPutLEDEntry *led;"): the fork deleted the whole LED
+#    event-handler subsystem. Upstream v10.0.0 implements it in
+#    ui/input-legacy.c (struct QEMUPutLEDEntry, led_handlers list,
+#    qemu_add/remove_led_event_handler, kbd_put_ledstate) and declares
+#    it in include/ui/console.h (typedefs QEMUPutKBDEvent /
+#    QEMUPutLEDEvent / QEMUPutMouseEvent, forward typedefs
+#    QEMUPutMouseEntry / QEMUPutKbdEntry / QEMUPutLEDEntry, and the
+#    add/remove/activate handler declarations + kbd_put_ledstate +
+#    qemu_mouse_set). Restored ui/input-legacy.c verbatim from upstream
+#    v10.0.0 (7750 bytes) as a new file, restored the console.h block
+#    verbatim (upstream lines 33-87, minus the comments the fork
+#    stripped elsewhere), and added 'input-legacy.c' to ui/meson.build
+#    system_ss (upstream position, after input-keymap.c). All functions
+#    input-legacy.c needs (qemu_input_handler_register/activate/
+#    unregister, qemu_input_event_send_key[_delay],
+#    qemu_input_key_number_to_qcode) exist in the fork's ui/input.c,
+#    and the MOUSE_EVENT_* defines it uses are part of the console.h
+#    restore. qmp_send_key (in input-legacy.c) needs the KeyValueList
+#    QAPI type — see the ui.json change below.
+#  - 'keyboard_layout' undeclared (ui/vnc.c:2066 ext_key_event and
+#    :3404 vnc_display_init): the fork stripped the global. Restored
+#    "extern const char *keyboard_layout;" in include/system/system.h
+#    (upstream position, after display_opengl) and the definition
+#    "const char* keyboard_layout;" in system/globals.c (same
+#    position). The fork's system.h has no old_param (upstream's next
+#    line) and nothing restored uses it, so it was NOT restored.
+#  - send-key QAPI command (qapi/ui.json): added { 'command':
+#    'send-key', 'data': { 'keys': ['KeyValue'], '*hold-time': 'int' } }
+#    in bare-definition style, in upstream order right after the
+#    KeyValue union. This makes qapi-gen.py emit KeyValueList
+#    (qapi-types-ui.h) and the qmp_send_key declaration
+#    (qapi-commands-ui.h); the implementation is qmp_send_key in the
+#    restored ui/input-legacy.c. No pragma.json exception needed:
+#    'send-key' is valid kebab-case (unlike client_migrate_info in
+#    run #12). qapi-gen.py validates (exit 0).
+#  NOT restored (no caller in the patched tree): index_from_key
+#  declaration in console.h (its definition comes with input-legacy.c
+#  and nothing calls it), qemu_console_fill_device_address and
+#  qemu_mouse_set implementations (no callers; only the qemu_mouse_set
+#  declaration was restored as part of the verbatim console.h block).
+#  Verification: host gcc -fsyntax-only (host headers; the cross libc
+#  dev headers are not installed on this VM) passes with zero errors on
+#  all 15 checked files: ui/vnc.c, vnc-jobs.c, vnc-enc-zrle.c,
+#  vnc-enc-tight.c, vnc-ws.c, vnc-auth-vencrypt.c, vnc-clipboard.c,
+#  ui/input-legacy.c, chardev/char-socket.c, io/channel-websock.c,
+#  ui/keymaps.c, ui/clipboard.c, ui/console.c, ui/input.c,
+#  system/globals.c, monitor/qmp-cmds-control.c, monitor/qmp.c,
+#  monitor/monitor.c. qapi-gen.py on the patched tree exits 0.
+#  Caveats: ui/vnc-auth-sasl.c was checked separately and fails on
+#  'SASL_OK' undeclared — NOT a patch defect: in CI it is only compiled
+#  when: sasl, and the NDK build env has no libsasl2 so vnc_sasl
+#  auto-disables (it was not among run #13's failed targets either).
+#  Earlier fixes preserved.
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
 index 0000000..f2b7fbe
@@ -29815,3 +29887,360 @@ index 245018e..e48b95e 100755
      default:
          abort();
      }
+diff --git a/include/system/system.h b/include/system/system.h
+index fbe12a0..c836ecb 100755
+--- a/include/system/system.h
++++ b/include/system/system.h
+@@ -29,6 +29,7 @@ extern int graphic_width;
+ extern int graphic_height;
+ extern int graphic_depth;
+ extern int display_opengl;
++extern const char *keyboard_layout;
+ extern uint8_t *boot_splash_filedata;
+ extern bool enable_cpu_pm;
+ extern QEMUClockType rtc_clock;
+diff --git a/include/ui/console.h b/include/ui/console.h
+index ab5d367..c41a885 100755
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -30,7 +30,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(QemuFixedTextConsole, QEMU_FIXED_TEXT_CONSOLE)
+ #define QEMU_IS_FIXED_TEXT_CONSOLE(c) \
+     object_dynamic_cast(OBJECT(c), TYPE_QEMU_FIXED_TEXT_CONSOLE)
+ 
++/* keyboard/mouse support */
+ 
++#define MOUSE_EVENT_LBUTTON 0x01
++#define MOUSE_EVENT_RBUTTON 0x02
++#define MOUSE_EVENT_MBUTTON 0x04
++#define MOUSE_EVENT_WHEELUP 0x08
++#define MOUSE_EVENT_WHEELDN 0x10
++
++/* identical to the ps/2 keyboard bits */
+ #define QEMU_SCROLL_LOCK_LED (1 << 0)
+ #define QEMU_NUM_LOCK_LED    (1 << 1)
+ #define QEMU_CAPS_LOCK_LED   (1 << 2)
+@@ -51,6 +59,27 @@ enum qemu_color_names {
+ #define ATTR2CHTYPE(c, fg, bg, bold) \
+     ((bold) << 21 | (bg) << 11 | (fg) << 8 | (c))
+ 
++typedef void QEMUPutKBDEvent(void *opaque, int keycode);
++typedef void QEMUPutLEDEvent(void *opaque, int ledstate);
++typedef void QEMUPutMouseEvent(void *opaque, int dx, int dy, int dz, int buttons_state);
++
++typedef struct QEMUPutMouseEntry QEMUPutMouseEntry;
++typedef struct QEMUPutKbdEntry QEMUPutKbdEntry;
++typedef struct QEMUPutLEDEntry QEMUPutLEDEntry;
++
++QEMUPutMouseEntry *qemu_add_mouse_event_handler(QEMUPutMouseEvent *func,
++                                                void *opaque, int absolute,
++                                                const char *name);
++void qemu_remove_mouse_event_handler(QEMUPutMouseEntry *entry);
++void qemu_activate_mouse_event_handler(QEMUPutMouseEntry *entry);
++
++QEMUPutLEDEntry *qemu_add_led_event_handler(QEMUPutLEDEvent *func, void *opaque);
++void qemu_remove_led_event_handler(QEMUPutLEDEntry *entry);
++
++void kbd_put_ledstate(int ledstate);
++
++bool qemu_mouse_set(int index, Error **errp);
++
+ #define QEMU_KEY_ESC1(c) ((c) | 0xe100)
+ #define QEMU_KEY_TAB        0x0009
+ #define QEMU_KEY_BACKSPACE  0x007f
+diff --git a/qapi/ui.json b/qapi/ui.json
+index b8fcc5d..fb17260 100755
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -45,6 +45,9 @@
+     'number': 'IntWrapper',
+     'qcode': 'QKeyCodeWrapper' } }
+ 
++{ 'command': 'send-key',
++  'data': { 'keys': ['KeyValue'], '*hold-time': 'int' } }
++
+ { 'enum'  : 'InputButton',
+   'data'  : [ 'left', 'middle', 'right', 'wheel-up', 'wheel-down', 'side',
+   'extra', 'wheel-left', 'wheel-right', 'touch' ] }
+diff --git a/system/globals.c b/system/globals.c
+index fbd651c..a4b4415 100755
+--- a/system/globals.c
++++ b/system/globals.c
+@@ -40,6 +40,7 @@ bool is_mlock_on_fault(MlockState state)
+ }
+ 
+ int display_opengl;
++const char* keyboard_layout;
+ MlockState mlock_state;
+ bool enable_cpu_pm;
+ int autostart = 1;
+diff --git a/ui/input-legacy.c b/ui/input-legacy.c
+new file mode 100644
+index 0000000..ca4bccb
+--- /dev/null
++++ b/ui/input-legacy.c
+@@ -0,0 +1,253 @@
++/*
++ * QEMU System Emulator
++ *
++ * Copyright (c) 2003-2008 Fabrice Bellard
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qapi/qapi-commands-ui.h"
++#include "ui/console.h"
++#include "keymaps.h"
++#include "ui/input.h"
++
++struct QEMUPutMouseEntry {
++    QEMUPutMouseEvent *qemu_put_mouse_event;
++    void *qemu_put_mouse_event_opaque;
++    int qemu_put_mouse_event_absolute;
++
++    /* new input core */
++    QemuInputHandler h;
++    QemuInputHandlerState *s;
++    int axis[INPUT_AXIS__MAX];
++    int buttons;
++};
++
++struct QEMUPutKbdEntry {
++    QEMUPutKBDEvent *put_kbd;
++    void *opaque;
++    QemuInputHandlerState *s;
++};
++
++struct QEMUPutLEDEntry {
++    QEMUPutLEDEvent *put_led;
++    void *opaque;
++    QTAILQ_ENTRY(QEMUPutLEDEntry) next;
++};
++
++static QTAILQ_HEAD(, QEMUPutLEDEntry) led_handlers =
++    QTAILQ_HEAD_INITIALIZER(led_handlers);
++
++int index_from_key(const char *key, size_t key_length)
++{
++    int i;
++
++    for (i = 0; i < Q_KEY_CODE__MAX; i++) {
++        if (!strncmp(key, QKeyCode_str(i), key_length) &&
++            !QKeyCode_str(i)[key_length]) {
++            break;
++        }
++    }
++
++    /* Return Q_KEY_CODE__MAX if the key is invalid */
++    return i;
++}
++
++static KeyValue *copy_key_value(KeyValue *src)
++{
++    KeyValue *dst = g_new(KeyValue, 1);
++    memcpy(dst, src, sizeof(*src));
++    if (dst->type == KEY_VALUE_KIND_NUMBER) {
++        QKeyCode code = qemu_input_key_number_to_qcode(dst->u.number.data);
++        dst->type = KEY_VALUE_KIND_QCODE;
++        dst->u.qcode.data = code;
++    }
++    return dst;
++}
++
++void qmp_send_key(KeyValueList *keys, bool has_hold_time, int64_t hold_time,
++                  Error **errp)
++{
++    KeyValueList *p;
++    KeyValue **up = NULL;
++    int count = 0;
++
++    if (!has_hold_time) {
++        hold_time = 0; /* use default */
++    }
++
++    for (p = keys; p != NULL; p = p->next) {
++        qemu_input_event_send_key(NULL, copy_key_value(p->value), true);
++        qemu_input_event_send_key_delay(hold_time);
++        up = g_realloc(up, sizeof(*up) * (count+1));
++        up[count] = copy_key_value(p->value);
++        count++;
++    }
++    while (count) {
++        count--;
++        qemu_input_event_send_key(NULL, up[count], false);
++        qemu_input_event_send_key_delay(hold_time);
++    }
++    g_free(up);
++}
++
++static void legacy_mouse_event(DeviceState *dev, QemuConsole *src,
++                               InputEvent *evt)
++{
++    static const int bmap[INPUT_BUTTON__MAX] = {
++        [INPUT_BUTTON_LEFT]   = MOUSE_EVENT_LBUTTON,
++        [INPUT_BUTTON_MIDDLE] = MOUSE_EVENT_MBUTTON,
++        [INPUT_BUTTON_RIGHT]  = MOUSE_EVENT_RBUTTON,
++    };
++    QEMUPutMouseEntry *s = (QEMUPutMouseEntry *)dev;
++    InputBtnEvent *btn;
++    InputMoveEvent *move;
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_BTN:
++        btn = evt->u.btn.data;
++        if (btn->down) {
++            s->buttons |= bmap[btn->button];
++        } else {
++            s->buttons &= ~bmap[btn->button];
++        }
++        if (btn->down && btn->button == INPUT_BUTTON_WHEEL_UP) {
++            s->qemu_put_mouse_event(s->qemu_put_mouse_event_opaque,
++                                    s->axis[INPUT_AXIS_X],
++                                    s->axis[INPUT_AXIS_Y],
++                                    -1,
++                                    s->buttons);
++        }
++        if (btn->down && btn->button == INPUT_BUTTON_WHEEL_DOWN) {
++            s->qemu_put_mouse_event(s->qemu_put_mouse_event_opaque,
++                                    s->axis[INPUT_AXIS_X],
++                                    s->axis[INPUT_AXIS_Y],
++                                    1,
++                                    s->buttons);
++        }
++        if (btn->down && btn->button == INPUT_BUTTON_WHEEL_RIGHT) {
++            s->qemu_put_mouse_event(s->qemu_put_mouse_event_opaque,
++                                    s->axis[INPUT_AXIS_X],
++                                    s->axis[INPUT_AXIS_Y],
++                                    -2,
++                                    s->buttons);
++        }
++        if (btn->down && btn->button == INPUT_BUTTON_WHEEL_LEFT) {
++            s->qemu_put_mouse_event(s->qemu_put_mouse_event_opaque,
++                                    s->axis[INPUT_AXIS_X],
++                                    s->axis[INPUT_AXIS_Y],
++                                    2,
++                                    s->buttons);
++        }
++        break;
++    case INPUT_EVENT_KIND_ABS:
++        move = evt->u.abs.data;
++        s->axis[move->axis] = move->value;
++        break;
++    case INPUT_EVENT_KIND_REL:
++        move = evt->u.rel.data;
++        s->axis[move->axis] += move->value;
++        break;
++    default:
++        break;
++    }
++}
++
++static void legacy_mouse_sync(DeviceState *dev)
++{
++    QEMUPutMouseEntry *s = (QEMUPutMouseEntry *)dev;
++
++    s->qemu_put_mouse_event(s->qemu_put_mouse_event_opaque,
++                            s->axis[INPUT_AXIS_X],
++                            s->axis[INPUT_AXIS_Y],
++                            0,
++                            s->buttons);
++
++    if (!s->qemu_put_mouse_event_absolute) {
++        s->axis[INPUT_AXIS_X] = 0;
++        s->axis[INPUT_AXIS_Y] = 0;
++    }
++}
++
++QEMUPutMouseEntry *qemu_add_mouse_event_handler(QEMUPutMouseEvent *func,
++                                                void *opaque, int absolute,
++                                                const char *name)
++{
++    QEMUPutMouseEntry *s;
++
++    s = g_new0(QEMUPutMouseEntry, 1);
++
++    s->qemu_put_mouse_event = func;
++    s->qemu_put_mouse_event_opaque = opaque;
++    s->qemu_put_mouse_event_absolute = absolute;
++
++    s->h.name = name;
++    s->h.mask = INPUT_EVENT_MASK_BTN |
++        (absolute ? INPUT_EVENT_MASK_ABS : INPUT_EVENT_MASK_REL);
++    s->h.event = legacy_mouse_event;
++    s->h.sync = legacy_mouse_sync;
++    s->s = qemu_input_handler_register((DeviceState *)s,
++                                       &s->h);
++
++    return s;
++}
++
++void qemu_activate_mouse_event_handler(QEMUPutMouseEntry *entry)
++{
++    qemu_input_handler_activate(entry->s);
++}
++
++void qemu_remove_mouse_event_handler(QEMUPutMouseEntry *entry)
++{
++    qemu_input_handler_unregister(entry->s);
++
++    g_free(entry);
++}
++
++QEMUPutLEDEntry *qemu_add_led_event_handler(QEMUPutLEDEvent *func,
++                                            void *opaque)
++{
++    QEMUPutLEDEntry *s;
++
++    s = g_new0(QEMUPutLEDEntry, 1);
++
++    s->put_led = func;
++    s->opaque = opaque;
++    QTAILQ_INSERT_TAIL(&led_handlers, s, next);
++    return s;
++}
++
++void qemu_remove_led_event_handler(QEMUPutLEDEntry *entry)
++{
++    if (entry == NULL)
++        return;
++    QTAILQ_REMOVE(&led_handlers, entry, next);
++    g_free(entry);
++}
++
++void kbd_put_ledstate(int ledstate)
++{
++    QEMUPutLEDEntry *cursor;
++
++    QTAILQ_FOREACH(cursor, &led_handlers, next) {
++        cursor->put_led(cursor->opaque, ledstate);
++    }
++}
+diff --git a/ui/meson.build b/ui/meson.build
+index d18c609..49a27be 100755
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -8,6 +8,7 @@ system_ss.add(files(
+   'cursor.c',
+   'dmabuf.c',
+   'input-keymap.c',
++  'input-legacy.c',
+   'input.c',
+   'kbd-state.c',
+   'keymaps.c',
