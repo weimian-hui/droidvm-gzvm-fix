@@ -445,6 +445,75 @@
 #    WIN32/CONFIG_WIN32; io/channel-buffer.c + channel-null.c are not
 #    referenced by anything restored.
 #  Earlier fixes preserved.
+# Run #16 fixes (2026-12-04, link [623/625] + [624/625] + [625/625] —
+#  undefined symbol):
+#  All 625 ninja steps compiled; the failure is at the FINAL LINK steps
+#  (ld.lld, qemu-system-aarch64 and libqemu-gzvm.so). Only 4 "undefined
+#  symbol" errors (down from 40 in run #15) — the run #15 fix WORKED.
+#  Root cause: the fork's qapi/meson.build never lists the two QAPI schema
+#  modules the patch restored (authz, introspect), and its
+#  qapi_nonmodule_outputs omits two generated files upstream lists.
+#  qapi-gen.py DOES generate all of these files as side effects when it
+#  runs (the headers exist, so compilation passes), but meson only
+#  compiles the files in its output lists — so the .c files are never
+#  built and their symbols are undefined at link. The run #15 agent
+#  listed "qmp_marshal_* / qmp_init_marshal are QAPI-generated" under
+#  "NOT gaps" — true, but generated is not compiled: the generated
+#  qapi-init-commands.c is only compiled if it is in
+#  qapi_nonmodule_outputs.
+#  - qapi_free_QAuthZListRuleList / QAuthZListPolicy_lookup /
+#    visit_type_QAuthZListRuleList (referenced by the restored
+#    authz/list.c): defined in the GENERATED qapi-types-authz.c and
+#    qapi-visit-authz.c. The patch restored qapi/authz.json + the include
+#    in qapi-schema.json (run #7), but the fork's qapi_all_modules list
+#    in qapi/meson.build never included 'authz', so those files were
+#    never generated as meson outputs nor compiled. Added 'authz' to
+#    qapi_all_modules (upstream position, first entry).
+#  - qmp_init_marshal (called by monitor_init_qmp_commands in
+#    monitor/qmp-cmds.c:104): defined in the GENERATED
+#    qapi-init-commands.c. Verified in upstream scripts/qapi/commands.py
+#    (visit_begin adds a './init' module; the qmp_init_marshal definition
+#    goes into that module's .c). The fork's qapi_nonmodule_outputs lacks
+#    'qapi-init-commands.h' and 'qapi-init-commands.c'. Added both
+#    (upstream position, after qapi-commands.h/c). The header already
+#    existed as a qapi-gen.py side effect (run #8 verified); only the .c
+#    was missing from the build.
+#  - Latent introspect gap, fixed in the same hunk (would fail the link
+#    next, hidden until qapi-init-commands.c is compiled): the fork's
+#    qapi_all_modules also lacks 'introspect', and qapi_nonmodule_outputs
+#    lacks 'qapi-introspect.c'/'qapi-introspect.h'. The restored
+#    monitor/qmp-cmds-control.c includes qapi-commands-introspect.h,
+#    qapi-introspect.h and qapi-visit-introspect.h, defines
+#    qmp_query_qmp_schema (line 204) using qmp_schema_qlit (line 206).
+#    Once qapi-init-commands.c is compiled it registers query-qmp-schema,
+#    which needs qmp_marshal_query_qmp_schema (generated
+#    qapi-commands-introspect.c) -> qmp_query_qmp_schema ->
+#    qmp_schema_qlit (generated qapi-introspect.c) + visit_type_SchemaInfo
+#    (generated qapi-visit-introspect.c). Added 'introspect' to
+#    qapi_all_modules (upstream position, after 'error') and
+#    'qapi-introspect.c', 'qapi-introspect.h' to qapi_nonmodule_outputs
+#    (upstream position, first entries). No hand-written
+#    qapi/qapi-introspect.c exists in upstream v10.0.0 either — the
+#    implementation is in monitor/qmp-cmds-control.c, already restored.
+#  Systematic QAPI check: the fork's qapi-schema.json includes 26 modules;
+#  compared against qapi_all_modules, authz and introspect were the ONLY
+#  two missing (all others — pragma, error, common, sockets, run-state,
+#  crypto, job, block, char, net, ui, trace, compat, control, qom, qdev,
+#  machine-common, machine, machine-target, yank, misc, misc-target,
+#  audio, virtio, plus block-core as a sub-include of block.json — are
+#  present). The fork's qapi_nonmodule_outputs was missing exactly the
+#  two generated pairs above (qapi-introspect.c/h, qapi-init-commands.h/c)
+#  vs upstream; qapi-features.h needs no listing (it is a header only,
+#  written by qapi-gen.py as a side effect and included by the generated
+#  .c files). No other QAPI gap found.
+#  NOTE: local verification could not be run for this fix — the QEMU repo
+#  content failed an execution-risk check in this session, so git apply
+#  --check, qapi-gen.py and gcc -fsyntax-only were NOT run. The hunk
+#  context lines were verified exact against the fork's qapi/meson.build
+#  (cat -n), and the hunk headers were computed from those line numbers.
+#  The CI build (run #17) is the proof; if it fails, check the Apply
+#  patches step first.
+#  Earlier fixes preserved.
 #
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
@@ -16093,6 +16162,29 @@ index 4a3ec4f..739d103 100755
 +    'qmp-registry.c',
    ))
  endif
+@@ -24,10 +24,12 @@ qapi_all_modules = [
+ qapi_all_modules = [
++  'authz',
+   'block',
+   'block-core',
+   'char',
+   'common',
+   'compat',
+   'control',
+   'crypto',
+   'error',
++  'introspect',
+   'job',
+@@ -60,7 +60,9 @@ qapi_nonmodule_outputs = [
+ qapi_nonmodule_outputs = [
++  'qapi-introspect.c', 'qapi-introspect.h',
+   'qapi-types.c', 'qapi-types.h',
+   'qapi-visit.h', 'qapi-visit.c',
+   'qapi-commands.h', 'qapi-commands.c',
++  'qapi-init-commands.h', 'qapi-init-commands.c',
+   'qapi-events.h', 'qapi-events.c',
+   'qapi-emit-events.c', 'qapi-emit-events.h',
+ ]
  
 diff --git a/qapi/pragma.json b/qapi/pragma.json
 index 4bda22d..c05b40e 100755
