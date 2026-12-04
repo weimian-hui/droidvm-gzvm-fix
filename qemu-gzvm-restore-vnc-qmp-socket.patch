@@ -16155,14 +16155,14 @@ diff --git a/qapi/meson.build b/qapi/meson.build
 index 4a3ec4f..739d103 100755
 --- a/qapi/meson.build
 +++ b/qapi/meson.build
-@@ -17,6 +17,7 @@ if have_system or have_tools or have_ga
+@@ -17,5 +17,6 @@ if have_system or have_tools or have_ga
    util_ss.add(files(
      'qmp-dispatch.c',
      'qmp-event.c',
 +    'qmp-registry.c',
    ))
  endif
-@@ -24,10 +24,12 @@ qapi_all_modules = [
+@@ -23,10 +23,12 @@ qapi_all_modules = [
  qapi_all_modules = [
 +  'authz',
    'block',
@@ -16175,7 +16175,7 @@ index 4a3ec4f..739d103 100755
    'error',
 +  'introspect',
    'job',
-@@ -60,7 +60,9 @@ qapi_nonmodule_outputs = [
+@@ -59,7 +59,9 @@ qapi_nonmodule_outputs = [
  qapi_nonmodule_outputs = [
 +  'qapi-introspect.c', 'qapi-introspect.h',
    'qapi-types.c', 'qapi-types.h',
