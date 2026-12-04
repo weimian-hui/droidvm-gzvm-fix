@@ -346,6 +346,106 @@
 #  functions (14 qcrypto_block_* + qcrypto_get_x509_cert_fingerprint)
 #  are called by nothing in the tree, so losing them is safe.
 #  Earlier fixes preserved.
+# Run #15 fixes (2026-12-04, link [620/621] + [621/621] — undefined symbol):
+#  All 621 ninja steps compiled; the failure is at the FINAL TWO LINK steps
+#  (ld.lld, qemu-system-aarch64 and libqemu-gzvm.so). 40 "undefined symbol"
+#  matches in total (lld stops after 20 per target, so more hid behind the
+#  limit). The run #14 crypto fix WORKED — no more duplicate qcrypto errors.
+#  Root cause (same class as runs #6-#13, but at link time): the fork deleted
+#  whole files / gutted files the restored code calls. Verified by a
+#  systematic source-level check: every symbol referenced by the restored
+#  monitor/qmp.c, io/channel-*.c, ui/vnc*.c, chardev/char-socket.c (and the
+#  other restored monitor/qapi/crypto/authz/system files) was checked
+#  against a definition index built from the whole patched tree.
+#  - qmp_dispatch / qmp_error_response (referenced by monitor/qmp.c): the
+#    fork's qapi/qmp-dispatch.c is GUTTED (33 lines — only the visitor
+#    helpers qobject_input/output_visitor_new_qmp remain; upstream is 296
+#    lines). Restored verbatim from upstream v10.0.0. It is already in
+#    util_ss via qapi/meson.build (fork lists it), so no meson change.
+#    NOTE: the restored file also calls qmp_command_available — see below.
+#  - buffer_end / buffer_advance (referenced by io/channel-websock.c):
+#    the fork has no util/buffer.c at all (header include/qemu/buffer.h
+#    was already restored). Restored util/buffer.c verbatim (173 lines)
+#    and added util_ss.add(files('buffer.c')) to the fork's `if have_block`
+#    block in util/meson.build (upstream position, after aio-wait.c).
+#    subdir('util') runs before the util_ss freeze, so util_ss is open.
+#  - qio_task_complete (referenced by io/channel-tls.c, channel-websock.c):
+#    the fork has no io/task.c at all (header include/io/task.h exists in
+#    the fork, comment-stripped but with all declarations). Restored
+#    io/task.c verbatim (241 lines) and added 'task.c' to io_ss in the
+#    io/meson.build hunk (upstream position, last entry after
+#    net-listener.c). io_ss is frozen after subdir('io'), so this is open.
+#  - qmp_command_available (called by the restored qapi/qmp-dispatch.c
+#    line 195): the fork's system/qdev-monitor.c is missing ONLY this
+#    function (diff vs upstream is otherwise comments, device-alias table
+#    entries and migration guards). Restored it verbatim (upstream lines
+#    1186-1195) at the end of system/qdev-monitor.c, plus the missing
+#    #include "qapi/qmp-registry.h" (upstream line 29; QmpCommand +
+#    QCO_ALLOW_PRECONFIG). phase_check/PHASE_MACHINE_READY come via
+#    hw/sysbus.h -> hw/qdev-core.h, already included. The upstream
+#    stubs/qmp-command-available.c stub is for non-system builds only;
+#    this build is a system build, so the real implementation is correct.
+#  - yank_register/unregister_function/instance (referenced by the
+#    restored chardev/char-socket.c): the fork has no util/yank.c at all
+#    (header include/qemu/yank.h exists in the fork; qapi/yank.json IS in
+#    the fork's qapi-schema.json, so qapi-commands-yank.h is generated).
+#    Restored util/yank.c verbatim (199 lines) and added
+#    util_ss.add(files('yank.c')) to the fork's `if have_block` block
+#    (upstream position, last entry before endif).
+#  - qbase64_decode (referenced by crypto/secret_common.c): the fork has
+#    no util/base64.c at all (header include/qemu/base64.h was restored
+#    in run #7). Restored util/base64.c verbatim (60 lines) and added
+#    util_ss.add(files('base64.c')) to the fork's `if have_block or
+#    have_ga` block (upstream position, after aiocb.c/async.c).
+#  - monitor_set_cpu (referenced by the restored monitor/qmp-cmds.c):
+#    defined ONLY in upstream monitor/hmp-cmds-target.c, which the fork
+#    deleted — and the whole file CANNOT be restored (it includes
+#    monitor/hmp-target.h and calls monitor_disas from disas/disas-mon.c,
+#    both also deleted by the fork). Minimal fix instead: the 12-line
+#    function restored verbatim into the fork's monitor/hmp-target.c
+#    (already in specific_ss, CONFIG_SYSTEM_ONLY), with
+#    #include "hw/core/cpu.h" (qemu_get_cpu, defined in the fork's
+#    cpu-common.c) and #include "qom/object.h" (OBJECT,
+#    object_get_canonical_path) added. mon_cpu_path exists in the fork's
+#    Monitor struct (monitor-internal.h:54).
+#  - trace_qio_task_* (8 events, called by the restored io/task.c): the
+#    fork's io/trace-events is missing the whole task.c block (upstream
+#    lines 3-10). Without them, tracetool generates no trace_qio_task_*
+#    definitions, so io/task.c's 8 trace calls are implicit declarations
+#    and would fail at link (hidden behind lld's 20-error limit in run
+#    #15). Restored the 8 event lines verbatim (upstream order, after the
+#    header) to io/trace-events. NOT restored: qio_channel_null_new
+#    (channel-null.c is not restored; nothing calls it). This was found by
+#    the host gcc -fsyntax-only check (implicit-declaration warnings on
+#    io/task.c) and confirmed by a systematic trace check: every trace_*
+#    call in every restored file was checked against its dir's
+#    trace-events — the 8 qio_task events are the ONLY real gap.
+#    (trace_init_backends / trace_init_file / trace_opt_parse in vl.c are
+#    real functions in trace/control.c, not generated events; and
+#    trace_event_get_state / _backends are macros in trace/control.h.)
+#  - Quoted-log caution (same lesson as run #13): the run #15 log quote
+#    lists qmp_request_new / qmp_request_free / qmp_command_name as
+#    undefined, referenced by monitor_qmp.c.o — but qmp_request_new
+#    appears NOWHERE in the patch or the patched tree (and in no local
+#    upstream tree v9.2.0/v10.0.0/v10.1.0/v10.2.0), qmp_request_free is
+#    static in the restored monitor/qmp.c itself, and nothing in the
+#    tree calls qmp_command_name (it IS defined by the restored
+#    qapi/qmp-registry.c, in util_ss before the freeze). Those three
+#    quoted lines do not match the tree and were NOT chased; the fixes
+#    above are the ones the systematic check proves missing.
+#  - NOT gaps (verified, no fix): gnutls_*/gcry_*/sasl_*/afalg_* calls are
+#    inside #ifdef CONFIG_* guards that are false in this build (no
+#    GNUTLS/GCRYPT/SASL/AF_ALG in the NDK build); pixman_*/png_*/jpeg_*/
+#    deflate*/inflate* are external linked libs; tight_*/zrle_* are
+#    macro-generated in their own files; error_setg/qemu_mutex_lock/
+#    qatomic_*/be16_to_cpu/... are macros; qmp_marshal_* /
+#    qmp_init_marshal are QAPI-generated; tpm_config_parse's call site
+#    is inside #ifdef CONFIG_TPM (fork builds with --disable-tpm);
+#    qemu_socket_select/unselect call sites are inside #ifdef
+#    WIN32/CONFIG_WIN32; io/channel-buffer.c + channel-null.c are not
+#    referenced by anything restored.
+#  Earlier fixes preserved.
+#
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
 index 0000000..f2b7fbe
@@ -13547,10 +13647,10 @@ index 0000000..55192b7
 +
 +type_init(qio_channel_websock_register_types);
 diff --git a/io/meson.build b/io/meson.build
-index 0bac267..60c058c 100755
+index 0bac267..bf1f2ae 100755
 --- a/io/meson.build
 +++ b/io/meson.build
-@@ -3,8 +3,10 @@ io_ss.add(files(
+@@ -3,9 +3,12 @@ io_ss.add(files(
    'channel-command.c',
    'channel-file.c',
    'channel-socket.c',
@@ -13561,6 +13661,8 @@ index 0bac267..60c058c 100755
    'channel.c',
    'dns-resolver.c',
    'net-listener.c',
++  'task.c',
+ ))
 diff --git a/meson.build b/meson.build
 index d1b72fd..8709bf7 100755
 --- a/meson.build
@@ -30383,3 +30485,1080 @@ index 78344df..44b838c 100755
  if have_system
    stub_ss.add(files('fw_cfg.c'))
  endif
+diff --git a/qapi/qmp-dispatch.c b/qapi/qmp-dispatch.c
+index f4e2d18..e569224 100644
+--- a/qapi/qmp-dispatch.c
++++ b/qapi/qmp-dispatch.c
+@@ -12,9 +12,18 @@
+  */
+ 
+ #include "qemu/osdep.h"
++
++#include "block/aio.h"
+ #include "qapi/compat-policy.h"
++#include "qapi/error.h"
++#include "qapi/qmp-registry.h"
++#include "qobject/qdict.h"
++#include "qobject/qjson.h"
+ #include "qapi/qobject-input-visitor.h"
+ #include "qapi/qobject-output-visitor.h"
++#include "qobject/qbool.h"
++#include "qemu/coroutine.h"
++#include "qemu/main-loop.h"
+ 
+ Visitor *qobject_input_visitor_new_qmp(QObject *obj)
+ {
+@@ -31,3 +40,257 @@ Visitor *qobject_output_visitor_new_qmp(QObject **result)
+     visit_set_policy(v, &compat_policy);
+     return v;
+ }
++
++static QDict *qmp_dispatch_check_obj(QDict *dict, bool allow_oob,
++                                     Error **errp)
++{
++    const char *exec_key = NULL;
++    const QDictEntry *ent;
++    const char *arg_name;
++    const QObject *arg_obj;
++
++    for (ent = qdict_first(dict); ent;
++         ent = qdict_next(dict, ent)) {
++        arg_name = qdict_entry_key(ent);
++        arg_obj = qdict_entry_value(ent);
++
++        if (!strcmp(arg_name, "execute")
++            || (!strcmp(arg_name, "exec-oob") && allow_oob)) {
++            if (qobject_type(arg_obj) != QTYPE_QSTRING) {
++                error_setg(errp, "QMP input member '%s' must be a string",
++                           arg_name);
++                return NULL;
++            }
++            if (exec_key) {
++                error_setg(errp, "QMP input member '%s' clashes with '%s'",
++                           arg_name, exec_key);
++                return NULL;
++            }
++            exec_key = arg_name;
++        } else if (!strcmp(arg_name, "arguments")) {
++            if (qobject_type(arg_obj) != QTYPE_QDICT) {
++                error_setg(errp,
++                           "QMP input member 'arguments' must be an object");
++                return NULL;
++            }
++        } else if (!strcmp(arg_name, "id")) {
++            continue;
++        } else {
++            error_setg(errp, "QMP input member '%s' is unexpected",
++                       arg_name);
++            return NULL;
++        }
++    }
++
++    if (!exec_key) {
++        error_setg(errp, "QMP input lacks member 'execute'");
++        return NULL;
++    }
++
++    return dict;
++}
++
++QDict *qmp_error_response(Error *err)
++{
++    QDict *rsp;
++
++    rsp = qdict_from_jsonf_nofail("{ 'error': { 'class': %s, 'desc': %s } }",
++                                  QapiErrorClass_str(error_get_class(err)),
++                                  error_get_pretty(err));
++    error_free(err);
++    return rsp;
++}
++
++/*
++ * Does @qdict look like a command to be run out-of-band?
++ */
++bool qmp_is_oob(const QDict *dict)
++{
++    return qdict_haskey(dict, "exec-oob")
++        && !qdict_haskey(dict, "execute");
++}
++
++typedef struct QmpDispatchBH {
++    const QmpCommand *cmd;
++    Monitor *cur_mon;
++    QDict *args;
++    QObject **ret;
++    Error **errp;
++    Coroutine *co;
++} QmpDispatchBH;
++
++static void do_qmp_dispatch_bh(void *opaque)
++{
++    QmpDispatchBH *data = opaque;
++
++    assert(monitor_cur() == NULL);
++    monitor_set_cur(qemu_coroutine_self(), data->cur_mon);
++    data->cmd->fn(data->args, data->ret, data->errp);
++    monitor_set_cur(qemu_coroutine_self(), NULL);
++    aio_co_wake(data->co);
++}
++
++/*
++ * Runs outside of coroutine context for OOB commands, but in coroutine
++ * context for everything else.
++ */
++QDict *coroutine_mixed_fn qmp_dispatch(const QmpCommandList *cmds, QObject *request,
++                                       bool allow_oob, Monitor *cur_mon)
++{
++    Error *err = NULL;
++    bool oob;
++    const char *command;
++    QDict *args;
++    const QmpCommand *cmd;
++    QDict *dict;
++    QObject *id;
++    QObject *ret = NULL;
++    QDict *rsp = NULL;
++
++    dict = qobject_to(QDict, request);
++    if (!dict) {
++        id = NULL;
++        error_setg(&err, "QMP input must be a JSON object");
++        goto out;
++    }
++
++    id = qdict_get(dict, "id");
++
++    if (!qmp_dispatch_check_obj(dict, allow_oob, &err)) {
++        goto out;
++    }
++
++    command = qdict_get_try_str(dict, "execute");
++    oob = false;
++    if (!command) {
++        assert(allow_oob);
++        command = qdict_get_str(dict, "exec-oob");
++        oob = true;
++    }
++    cmd = qmp_find_command(cmds, command);
++    if (cmd == NULL) {
++        error_set(&err, ERROR_CLASS_COMMAND_NOT_FOUND,
++                  "The command %s has not been found", command);
++        goto out;
++    }
++    if (!compat_policy_input_ok(cmd->features, &compat_policy,
++                                ERROR_CLASS_COMMAND_NOT_FOUND,
++                                "command", command, &err)) {
++        goto out;
++    }
++    if (!cmd->enabled) {
++        error_set(&err, ERROR_CLASS_COMMAND_NOT_FOUND,
++                  "Command %s has been disabled%s%s",
++                  command,
++                  cmd->disable_reason ? ": " : "",
++                  cmd->disable_reason ?: "");
++        goto out;
++    }
++    if (oob && !(cmd->options & QCO_ALLOW_OOB)) {
++        error_setg(&err, "The command %s does not support OOB",
++                   command);
++        goto out;
++    }
++
++    if (!qmp_command_available(cmd, &err)) {
++        goto out;
++    }
++
++    if (!qdict_haskey(dict, "arguments")) {
++        args = qdict_new();
++    } else {
++        args = qdict_get_qdict(dict, "arguments");
++        qobject_ref(args);
++    }
++
++    assert(!(oob && qemu_in_coroutine()));
++    assert(monitor_cur() == NULL);
++    if (!!(cmd->options & QCO_COROUTINE) == qemu_in_coroutine()) {
++        if (qemu_in_coroutine()) {
++            /*
++             * Move the coroutine from iohandler_ctx to qemu_aio_context for
++             * executing the command handler so that it can make progress if it
++             * involves an AIO_WAIT_WHILE().
++             */
++            aio_co_schedule(qemu_get_aio_context(), qemu_coroutine_self());
++            qemu_coroutine_yield();
++        }
++
++        monitor_set_cur(qemu_coroutine_self(), cur_mon);
++        cmd->fn(args, &ret, &err);
++        monitor_set_cur(qemu_coroutine_self(), NULL);
++
++        if (qemu_in_coroutine()) {
++            /*
++             * Yield and reschedule so the main loop stays responsive.
++             *
++             * Move back to iohandler_ctx so that nested event loops for
++             * qemu_aio_context don't start new monitor commands.
++             */
++            aio_co_schedule(iohandler_get_aio_context(),
++                            qemu_coroutine_self());
++            qemu_coroutine_yield();
++        }
++    } else {
++       /*
++        * Actual context doesn't match the one the command needs.
++        *
++        * Case 1: we are in coroutine context, but command does not
++        * have QCO_COROUTINE.  We need to drop out of coroutine
++        * context for executing it.
++        *
++        * Case 2: we are outside coroutine context, but command has
++        * QCO_COROUTINE.  Can't actually happen, because we get here
++        * outside coroutine context only when executing a command
++        * out of band, and OOB commands never have QCO_COROUTINE.
++        */
++        assert(!oob && qemu_in_coroutine() && !(cmd->options & QCO_COROUTINE));
++
++        QmpDispatchBH data = {
++            .cur_mon    = cur_mon,
++            .cmd        = cmd,
++            .args       = args,
++            .ret        = &ret,
++            .errp       = &err,
++            .co         = qemu_coroutine_self(),
++        };
++        aio_bh_schedule_oneshot(iohandler_get_aio_context(), do_qmp_dispatch_bh,
++                                &data);
++        qemu_coroutine_yield();
++    }
++    qobject_unref(args);
++    if (err) {
++        /* or assert(!ret) after reviewing all handlers: */
++        qobject_unref(ret);
++        goto out;
++    }
++
++    if (cmd->options & QCO_NO_SUCCESS_RESP) {
++        g_assert(!ret);
++        return NULL;
++    } else if (!ret) {
++        /*
++         * When the command's schema has no 'returns', cmd->fn()
++         * leaves @ret null.  The QMP spec calls for an empty object
++         * then; supply it.
++         */
++        ret = QOBJECT(qdict_new());
++    }
++
++    rsp = qdict_new();
++    qdict_put_obj(rsp, "return", ret);
++
++out:
++    if (err) {
++        assert(!rsp);
++        rsp = qmp_error_response(err);
++    }
++
++    assert(rsp);
++
++    if (id) {
++        qdict_put_obj(rsp, "id", qobject_ref(id));
++    }
++
++    return rsp;
++}
+diff --git a/util/buffer.c b/util/buffer.c
+new file mode 100644
+index 0000000..743eaa9
+--- /dev/null
++++ b/util/buffer.c
+@@ -0,0 +1,173 @@
++/*
++ * QEMU generic buffers
++ *
++ * Copyright (c) 2015 Red Hat, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/host-utils.h"
++#include "qemu/buffer.h"
++#include "trace.h"
++
++#define BUFFER_MIN_INIT_SIZE     4096
++#define BUFFER_MIN_SHRINK_SIZE  65536
++
++/* define the factor alpha for the exponential smoothing
++ * that is used in the average size calculation. a shift
++ * of 7 results in an alpha of 1/2^7. */
++#define BUFFER_AVG_SIZE_SHIFT       7
++
++static size_t buffer_req_size(Buffer *buffer, size_t len)
++{
++    return MAX(BUFFER_MIN_INIT_SIZE,
++               pow2ceil(buffer->offset + len));
++}
++
++static void buffer_adj_size(Buffer *buffer, size_t len)
++{
++    size_t old = buffer->capacity;
++    buffer->capacity = buffer_req_size(buffer, len);
++    buffer->buffer = g_realloc(buffer->buffer, buffer->capacity);
++    trace_buffer_resize(buffer->name ?: "unnamed",
++                        old, buffer->capacity);
++
++    /* make it even harder for the buffer to shrink, reset average size
++     * to current capacity if it is larger than the average. */
++    buffer->avg_size = MAX(buffer->avg_size,
++                           buffer->capacity << BUFFER_AVG_SIZE_SHIFT);
++}
++
++void buffer_init(Buffer *buffer, const char *name, ...)
++{
++    va_list ap;
++
++    va_start(ap, name);
++    buffer->name = g_strdup_vprintf(name, ap);
++    va_end(ap);
++}
++
++static uint64_t buffer_get_avg_size(Buffer *buffer)
++{
++    return buffer->avg_size >> BUFFER_AVG_SIZE_SHIFT;
++}
++
++void buffer_shrink(Buffer *buffer)
++{
++    size_t new;
++
++    /* Calculate the average size of the buffer as
++     * avg_size = avg_size * ( 1 - a ) + required_size * a
++     * where a is 1 / 2 ^ BUFFER_AVG_SIZE_SHIFT. */
++    buffer->avg_size *= (1 << BUFFER_AVG_SIZE_SHIFT) - 1;
++    buffer->avg_size >>= BUFFER_AVG_SIZE_SHIFT;
++    buffer->avg_size += buffer_req_size(buffer, 0);
++
++    /* And then only shrink if the average size of the buffer is much
++     * too big, to avoid bumping up & down the buffers all the time.
++     * realloc() isn't exactly cheap ...  */
++    new = buffer_req_size(buffer, buffer_get_avg_size(buffer));
++    if (new < buffer->capacity >> 3 &&
++        new >= BUFFER_MIN_SHRINK_SIZE) {
++        buffer_adj_size(buffer, buffer_get_avg_size(buffer));
++    }
++
++    buffer_adj_size(buffer, 0);
++}
++
++void buffer_reserve(Buffer *buffer, size_t len)
++{
++    if ((buffer->capacity - buffer->offset) < len) {
++        buffer_adj_size(buffer, len);
++    }
++}
++
++gboolean buffer_empty(Buffer *buffer)
++{
++    return buffer->offset == 0;
++}
++
++uint8_t *buffer_end(Buffer *buffer)
++{
++    return buffer->buffer + buffer->offset;
++}
++
++void buffer_reset(Buffer *buffer)
++{
++    buffer->offset = 0;
++    buffer_shrink(buffer);
++}
++
++void buffer_free(Buffer *buffer)
++{
++    trace_buffer_free(buffer->name ?: "unnamed", buffer->capacity);
++    g_free(buffer->buffer);
++    g_free(buffer->name);
++    buffer->offset = 0;
++    buffer->capacity = 0;
++    buffer->buffer = NULL;
++    buffer->name = NULL;
++}
++
++void buffer_append(Buffer *buffer, const void *data, size_t len)
++{
++    memcpy(buffer->buffer + buffer->offset, data, len);
++    buffer->offset += len;
++}
++
++void buffer_advance(Buffer *buffer, size_t len)
++{
++    memmove(buffer->buffer, buffer->buffer + len,
++            (buffer->offset - len));
++    buffer->offset -= len;
++    buffer_shrink(buffer);
++}
++
++void buffer_move_empty(Buffer *to, Buffer *from)
++{
++    trace_buffer_move_empty(to->name ?: "unnamed",
++                            from->offset,
++                            from->name ?: "unnamed");
++    assert(to->offset == 0);
++
++    g_free(to->buffer);
++    to->offset = from->offset;
++    to->capacity = from->capacity;
++    to->buffer = from->buffer;
++
++    from->offset = 0;
++    from->capacity = 0;
++    from->buffer = NULL;
++}
++
++void buffer_move(Buffer *to, Buffer *from)
++{
++    if (to->offset == 0) {
++        buffer_move_empty(to, from);
++        return;
++    }
++
++    trace_buffer_move(to->name ?: "unnamed",
++                      from->offset,
++                      from->name ?: "unnamed");
++    buffer_reserve(to, from->offset);
++    buffer_append(to, from->buffer, from->offset);
++
++    g_free(from->buffer);
++    from->offset = 0;
++    from->capacity = 0;
++    from->buffer = NULL;
++}
+diff --git a/util/meson.build b/util/meson.build
+index 57f7700..8a2b09f 100755
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -43,6 +43,7 @@ endif
+ 
+ if have_block or have_ga
+   util_ss.add(files('aiocb.c', 'async.c'))
++  util_ss.add(files('base64.c'))
+   util_ss.add(files('main-loop.c'))
+   util_ss.add(files('qemu-coroutine.c', 'qemu-coroutine-lock.c'))
+   util_ss.add(files(f'coroutine-@coroutine_backend@.c'))
+@@ -53,10 +54,12 @@ if have_block or have_ga or have_user
+ endif
+ if have_block
+   util_ss.add(files('aio-wait.c'))
++  util_ss.add(files('buffer.c'))
+   util_ss.add(files('bufferiszero.c'))
+   util_ss.add(files('iov.c'))
+   util_ss.add(files('block-helpers.c'))
+   util_ss.add(files('qemu-coroutine-sleep.c'))
+   util_ss.add(files('readline.c'))
+   util_ss.add(files('timed-average.c'))
++  util_ss.add(files('yank.c'))
+ endif
+diff --git a/io/task.c b/io/task.c
+new file mode 100644
+index 0000000..451f26f
+--- /dev/null
++++ b/io/task.c
+@@ -0,0 +1,241 @@
++/*
++ * QEMU I/O task
++ *
++ * Copyright (c) 2015 Red Hat, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "qemu/osdep.h"
++#include "io/task.h"
++#include "qapi/error.h"
++#include "qemu/thread.h"
++#include "qom/object.h"
++#include "trace.h"
++
++struct QIOTaskThreadData {
++    QIOTaskWorker worker;
++    gpointer opaque;
++    GDestroyNotify destroy;
++    GMainContext *context;
++    GSource *completion;
++};
++
++
++struct QIOTask {
++    Object *source;
++    QIOTaskFunc func;
++    gpointer opaque;
++    GDestroyNotify destroy;
++    Error *err;
++    gpointer result;
++    GDestroyNotify destroyResult;
++    QemuMutex thread_lock;
++    QemuCond thread_cond;
++    struct QIOTaskThreadData *thread;
++};
++
++
++QIOTask *qio_task_new(Object *source,
++                      QIOTaskFunc func,
++                      gpointer opaque,
++                      GDestroyNotify destroy)
++{
++    QIOTask *task;
++
++    task = g_new0(QIOTask, 1);
++
++    task->source = source;
++    object_ref(source);
++    task->func = func;
++    task->opaque = opaque;
++    task->destroy = destroy;
++    qemu_mutex_init(&task->thread_lock);
++    qemu_cond_init(&task->thread_cond);
++
++    trace_qio_task_new(task, source, func, opaque);
++
++    return task;
++}
++
++static void qio_task_free(QIOTask *task)
++{
++    qemu_mutex_lock(&task->thread_lock);
++    if (task->thread) {
++        if (task->thread->destroy) {
++            task->thread->destroy(task->thread->opaque);
++        }
++
++        if (task->thread->context) {
++            g_main_context_unref(task->thread->context);
++        }
++
++        g_free(task->thread);
++    }
++
++    if (task->destroy) {
++        task->destroy(task->opaque);
++    }
++    if (task->destroyResult) {
++        task->destroyResult(task->result);
++    }
++    if (task->err) {
++        error_free(task->err);
++    }
++    object_unref(task->source);
++
++    qemu_mutex_unlock(&task->thread_lock);
++    qemu_mutex_destroy(&task->thread_lock);
++    qemu_cond_destroy(&task->thread_cond);
++
++    g_free(task);
++}
++
++
++static gboolean qio_task_thread_result(gpointer opaque)
++{
++    QIOTask *task = opaque;
++
++    trace_qio_task_thread_result(task);
++    qio_task_complete(task);
++
++    return FALSE;
++}
++
++
++static gpointer qio_task_thread_worker(gpointer opaque)
++{
++    QIOTask *task = opaque;
++
++    trace_qio_task_thread_run(task);
++
++    task->thread->worker(task, task->thread->opaque);
++
++    /* We're running in the background thread, and must only
++     * ever report the task results in the main event loop
++     * thread. So we schedule an idle callback to report
++     * the worker results
++     */
++    trace_qio_task_thread_exit(task);
++
++    qemu_mutex_lock(&task->thread_lock);
++
++    task->thread->completion = g_idle_source_new();
++    g_source_set_callback(task->thread->completion,
++                          qio_task_thread_result, task, NULL);
++    g_source_attach(task->thread->completion,
++                    task->thread->context);
++    g_source_unref(task->thread->completion);
++    trace_qio_task_thread_source_attach(task, task->thread->completion);
++
++    qemu_cond_signal(&task->thread_cond);
++    qemu_mutex_unlock(&task->thread_lock);
++
++    return NULL;
++}
++
++
++void qio_task_run_in_thread(QIOTask *task,
++                            QIOTaskWorker worker,
++                            gpointer opaque,
++                            GDestroyNotify destroy,
++                            GMainContext *context)
++{
++    struct QIOTaskThreadData *data = g_new0(struct QIOTaskThreadData, 1);
++    QemuThread thread;
++
++    if (context) {
++        g_main_context_ref(context);
++    }
++
++    data->worker = worker;
++    data->opaque = opaque;
++    data->destroy = destroy;
++    data->context = context;
++
++    task->thread = data;
++
++    trace_qio_task_thread_start(task, worker, opaque);
++    qemu_thread_create(&thread,
++                       "io-task-worker",
++                       qio_task_thread_worker,
++                       task,
++                       QEMU_THREAD_DETACHED);
++}
++
++
++void qio_task_wait_thread(QIOTask *task)
++{
++    qemu_mutex_lock(&task->thread_lock);
++    g_assert(task->thread != NULL);
++    while (task->thread->completion == NULL) {
++        qemu_cond_wait(&task->thread_cond, &task->thread_lock);
++    }
++
++    trace_qio_task_thread_source_cancel(task, task->thread->completion);
++    g_source_destroy(task->thread->completion);
++    qemu_mutex_unlock(&task->thread_lock);
++
++    qio_task_thread_result(task);
++}
++
++
++void qio_task_complete(QIOTask *task)
++{
++    task->func(task, task->opaque);
++    trace_qio_task_complete(task);
++    qio_task_free(task);
++}
++
++
++void qio_task_set_error(QIOTask *task,
++                        Error *err)
++{
++    error_propagate(&task->err, err);
++}
++
++
++bool qio_task_propagate_error(QIOTask *task,
++                              Error **errp)
++{
++    if (task->err) {
++        error_propagate(errp, task->err);
++        task->err = NULL;
++        return true;
++    }
++
++    return false;
++}
++
++
++void qio_task_set_result_pointer(QIOTask *task,
++                                 gpointer result,
++                                 GDestroyNotify destroy)
++{
++    task->result = result;
++    task->destroyResult = destroy;
++}
++
++
++gpointer qio_task_get_result_pointer(QIOTask *task)
++{
++    return task->result;
++}
++
++
++Object *qio_task_get_source(QIOTask *task)
++{
++    return task->source;
++}
+diff --git a/system/qdev-monitor.c b/system/qdev-monitor.c
+index 9ab1871..89c338e 100755
+--- a/system/qdev-monitor.c
++++ b/system/qdev-monitor.c
+@@ -26,6 +26,7 @@
+ #include "system/runstate.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-qdev.h"
++#include "qapi/qmp-registry.h"
+ #include "qobject/qdict.h"
+ #include "qapi/qmp/qerror.h"
+ #include "qobject/qstring.h"
+@@ -1039,3 +1040,14 @@ int qemu_global_option(const char *str)
+ 
+     return 0;
+ }
++
++bool qmp_command_available(const QmpCommand *cmd, Error **errp)
++{
++    if (!phase_check(PHASE_MACHINE_READY) &&
++        !(cmd->options & QCO_ALLOW_PRECONFIG)) {
++        error_setg(errp, "The command '%s' is permitted only after machine initialization has completed",
++                   cmd->name);
++        return false;
++    }
++    return true;
++}
+diff --git a/util/yank.c b/util/yank.c
+new file mode 100644
+index 0000000..eaac505
+--- /dev/null
++++ b/util/yank.c
+@@ -0,0 +1,199 @@
++/*
++ * QEMU yank feature
++ *
++ * Copyright (c) Lukas Straub <lukasstraub2@web.de>
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/thread.h"
++#include "qemu/queue.h"
++#include "qemu/lockable.h"
++#include "qapi/qapi-commands-yank.h"
++#include "qapi/qapi-visit-yank.h"
++#include "qapi/clone-visitor.h"
++#include "qemu/yank.h"
++
++struct YankFuncAndParam {
++    YankFn *func;
++    void *opaque;
++    QLIST_ENTRY(YankFuncAndParam) next;
++};
++
++struct YankInstanceEntry {
++    YankInstance *instance;
++    QLIST_HEAD(, YankFuncAndParam) yankfns;
++    QLIST_ENTRY(YankInstanceEntry) next;
++};
++
++typedef struct YankFuncAndParam YankFuncAndParam;
++typedef struct YankInstanceEntry YankInstanceEntry;
++
++/*
++ * This lock protects the yank_instance_list below. Because it's taken by
++ * OOB-capable commands, it must be "fast", i.e. it may only be held for a
++ * bounded, short time. See docs/devel/qapi-code-gen.rst for additional
++ * information.
++ */
++static QemuMutex yank_lock;
++
++static QLIST_HEAD(, YankInstanceEntry) yank_instance_list
++    = QLIST_HEAD_INITIALIZER(yank_instance_list);
++
++static bool yank_instance_equal(const YankInstance *a, const YankInstance *b)
++{
++    if (a->type != b->type) {
++        return false;
++    }
++
++    switch (a->type) {
++    case YANK_INSTANCE_TYPE_BLOCK_NODE:
++        return g_str_equal(a->u.block_node.node_name,
++                           b->u.block_node.node_name);
++
++    case YANK_INSTANCE_TYPE_CHARDEV:
++        return g_str_equal(a->u.chardev.id, b->u.chardev.id);
++
++    case YANK_INSTANCE_TYPE_MIGRATION:
++        return true;
++
++    default:
++        abort();
++    }
++}
++
++static YankInstanceEntry *yank_find_entry(const YankInstance *instance)
++{
++    YankInstanceEntry *entry;
++
++    QLIST_FOREACH(entry, &yank_instance_list, next) {
++        if (yank_instance_equal(entry->instance, instance)) {
++            return entry;
++        }
++    }
++    return NULL;
++}
++
++bool yank_register_instance(const YankInstance *instance, Error **errp)
++{
++    YankInstanceEntry *entry;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++
++    if (yank_find_entry(instance)) {
++        error_setg(errp, "duplicate yank instance");
++        return false;
++    }
++
++    entry = g_new0(YankInstanceEntry, 1);
++    entry->instance = QAPI_CLONE(YankInstance, instance);
++    QLIST_INIT(&entry->yankfns);
++    QLIST_INSERT_HEAD(&yank_instance_list, entry, next);
++
++    return true;
++}
++
++void yank_unregister_instance(const YankInstance *instance)
++{
++    YankInstanceEntry *entry;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++    entry = yank_find_entry(instance);
++    assert(entry);
++
++    assert(QLIST_EMPTY(&entry->yankfns));
++    QLIST_REMOVE(entry, next);
++    qapi_free_YankInstance(entry->instance);
++    g_free(entry);
++}
++
++void yank_register_function(const YankInstance *instance,
++                            YankFn *func,
++                            void *opaque)
++{
++    YankInstanceEntry *entry;
++    YankFuncAndParam *func_entry;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++    entry = yank_find_entry(instance);
++    assert(entry);
++
++    func_entry = g_new0(YankFuncAndParam, 1);
++    func_entry->func = func;
++    func_entry->opaque = opaque;
++
++    QLIST_INSERT_HEAD(&entry->yankfns, func_entry, next);
++}
++
++void yank_unregister_function(const YankInstance *instance,
++                              YankFn *func,
++                              void *opaque)
++{
++    YankInstanceEntry *entry;
++    YankFuncAndParam *func_entry;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++    entry = yank_find_entry(instance);
++    assert(entry);
++
++    QLIST_FOREACH(func_entry, &entry->yankfns, next) {
++        if (func_entry->func == func && func_entry->opaque == opaque) {
++            QLIST_REMOVE(func_entry, next);
++            g_free(func_entry);
++            return;
++        }
++    }
++
++    abort();
++}
++
++void qmp_yank(YankInstanceList *instances,
++              Error **errp)
++{
++    YankInstanceList *tail;
++    YankInstanceEntry *entry;
++    YankFuncAndParam *func_entry;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++    for (tail = instances; tail; tail = tail->next) {
++        entry = yank_find_entry(tail->value);
++        if (!entry) {
++            error_set(errp, ERROR_CLASS_DEVICE_NOT_FOUND, "Instance not found");
++            return;
++        }
++    }
++    for (tail = instances; tail; tail = tail->next) {
++        entry = yank_find_entry(tail->value);
++        assert(entry);
++        QLIST_FOREACH(func_entry, &entry->yankfns, next) {
++            func_entry->func(func_entry->opaque);
++        }
++    }
++}
++
++YankInstanceList *qmp_query_yank(Error **errp)
++{
++    YankInstanceEntry *entry;
++    YankInstanceList *ret;
++
++    ret = NULL;
++
++    QEMU_LOCK_GUARD(&yank_lock);
++    QLIST_FOREACH(entry, &yank_instance_list, next) {
++        YankInstanceList *new_entry;
++        new_entry = g_new0(YankInstanceList, 1);
++        new_entry->value = QAPI_CLONE(YankInstance, entry->instance);
++        new_entry->next = ret;
++        ret = new_entry;
++    }
++
++    return ret;
++}
++
++static void __attribute__((__constructor__)) yank_init(void)
++{
++    qemu_mutex_init(&yank_lock);
++}
+diff --git a/util/base64.c b/util/base64.c
+new file mode 100644
+index 0000000..811111a
+--- /dev/null
++++ b/util/base64.c
+@@ -0,0 +1,60 @@
++/*
++ * QEMU base64 helpers
++ *
++ * Copyright (c) 2015 Red Hat, Inc.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/base64.h"
++
++static const char *base64_valid_chars =
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\n";
++
++uint8_t *qbase64_decode(const char *input,
++                        size_t in_len,
++                        size_t *out_len,
++                        Error **errp)
++{
++    *out_len = 0;
++
++    if (in_len != -1) {
++        /* Lack of NUL terminator is an error */
++        if (input[in_len] != '\0') {
++            error_setg(errp, "Base64 data is not NUL terminated");
++            return NULL;
++        }
++        /* Check there's no NULs embedded since we expect
++         * this to be valid base64 data */
++        if (memchr(input, '\0', in_len) != NULL) {
++            error_setg(errp, "Base64 data contains embedded NUL characters");
++            return NULL;
++        }
++
++        /* Now we know its a valid nul terminated string
++         * strspn is safe to use... */
++    } else {
++        in_len = strlen(input);
++    }
++
++    if (strspn(input, base64_valid_chars) != in_len) {
++        error_setg(errp, "Base64 data contains invalid characters");
++        return NULL;
++    }
++
++    return g_base64_decode(input, out_len);
++}
+diff --git a/monitor/hmp-target.c b/monitor/hmp-target.c
+index 7a5f84b..cd543e1 100755
+--- a/monitor/hmp-target.c
++++ b/monitor/hmp-target.c
+@@ -26,6 +26,22 @@
+ #include "monitor-internal.h"
+ #include "monitor/hmp.h"
+ #include "qemu/cutils.h"
++#include "hw/core/cpu.h"
++#include "qom/object.h"
++
++/* Set the current CPU defined by the user. Callers must hold BQL. */
++int monitor_set_cpu(Monitor *mon, int cpu_index)
++{
++    CPUState *cpu;
++
++    cpu = qemu_get_cpu(cpu_index);
++    if (cpu == NULL) {
++        return -1;
++    }
++    g_free(mon->mon_cpu_path);
++    mon->mon_cpu_path = object_get_canonical_path(OBJECT(cpu));
++    return 0;
++}
+ 
+ static HMPCommand hmp_info_cmds[];
+ 
+diff --git a/io/trace-events b/io/trace-events
+index d1a78c8..ef47e33 100755
+--- a/io/trace-events
++++ b/io/trace-events
+@@ -1,5 +1,15 @@
+ # See docs/devel/tracing.rst for syntax documentation.
+ 
++# task.c
++qio_task_new(void *task, void *source, void *func, void *opaque) "Task new task=%p source=%p func=%p opaque=%p"
++qio_task_complete(void *task) "Task complete task=%p"
++qio_task_thread_start(void *task, void *worker, void *opaque) "Task thread start task=%p worker=%p opaque=%p"
++qio_task_thread_run(void *task) "Task thread run task=%p"
++qio_task_thread_exit(void *task) "Task thread exit task=%p"
++qio_task_thread_result(void *task) "Task thread result task=%p"
++qio_task_thread_source_attach(void *task, void *source) "Task thread source attach task=%p source=%p"
++qio_task_thread_source_cancel(void *task, void *source) "Task thread source cancel task=%p source=%p"
++
+ # channel-socket.c
+ qio_channel_socket_new(void *ioc) "Socket new ioc=%p"
+ qio_channel_socket_new_fd(void *ioc, int fd) "Socket new ioc=%p fd=%d"
