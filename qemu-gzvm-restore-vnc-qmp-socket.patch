@@ -174,6 +174,54 @@
 #  datadir helpers are referenced. Upstream v10.0.0 has no other
 #  QEMU_FILE_TYPE_* values (only BIOS and KEYMAP; DTB is a later enum).
 #  Earlier fixes preserved.
+#
+#
+# Run #12 fixes (2026-12-04, ninja compile [452/619] — ui/ui-qmp-cmds.c):
+#  - ImageFormat / IMAGE_FORMAT_PNG undeclared: the fork's qapi/ui.json
+#    was stripped of the ImageFormat enum and the screendump command
+#    that the restored ui/ui-qmp-cmds.c implements (qmp_screendump).
+#    Restored both verbatim from upstream v10.0.0 qapi/ui.json in
+#    upstream order, right after expire_password and before
+#    VncBasicInfo: ImageFormat enum (data ['ppm', 'png'], Since 7.1)
+#    and the screendump command (data filename/*device/*head/*format,
+#    coroutine, 'if': 'CONFIG_PIXMAN'). The Spice section between
+#    screendump and VncBasicInfo is intentionally NOT restored:
+#    CONFIG_SPICE is off (-Dspice=disabled) and no restored file uses
+#    SpiceInfo/query-spice (qmp_query_spice in ui/spice-module.c is
+#    #ifdef CONFIG_SPICE-guarded). The restored ui-qmp-cmds.c already
+#    #includes "qapi/qapi-commands-ui.h" (which pulls in
+#    qapi-types-ui.h), so the schema restore alone is the fix.
+#  - client_migrate_info command also missing (same root cause): the
+#    restored ui/ui-qmp-cmds.c defines qmp_client_migrate_info, but
+#    the command was stripped from qapi/ui.json, so it only produced
+#    a [-Wmissing-prototypes] warning. Restored the command verbatim
+#    from upstream v10.0.0 (last definition in ui.json) after
+#    display-update. This also fixes that one warning. NOTE: qapi-gen.py
+#    initially rejected the restored command ("name of command must not
+#    use uppercase or '_'") because the fork's qapi/pragma.json
+#    command-name-exceptions list lacks it — upstream lists
+#    client_migrate_info there (with add_client, block_set_io_throttle,
+#    netdev_add, netdev_del, set_link, which this patch does not need:
+#    those commands live in block/net/misc.json files we do not restore,
+#    and add-client is not in upstream v10.0.0's schema at all). Added
+#    'client_migrate_info' to the patch's pragma.json hunk (alphabetical
+#    position, after 'block_resize'). qapi-gen.py now validates (exit 0)
+#    and the generated qapi-types-ui.h defines ImageFormat /
+#    IMAGE_FORMAT_PNG and qapi-commands-ui.h declares qmp_screendump and
+#    qmp_client_migrate_info.
+#  - The other two [-Wmissing-prototypes] warnings (qmp_add_client_spice,
+#    qmp_add_client_vnc) are NOT a patch defect: the add-client command
+#    is not in upstream v10.0.0's QAPI schema at all (no add-client /
+#    AddClientOptions in any qapi/*.json, nor in the 11.1.93 tree), so
+#    upstream builds with the same warnings. Nothing to restore.
+#  Systematic check of the restored ui/ files (same class of problem):
+#  every QAPI type the restored ui/*.c use was checked against the
+#  patched qapi/ui.json — VncBasicInfo/VncServerInfo/VncClientInfo/
+#  VncInfo/VncPrimaryAuth/VncVencryptSubAuth/VncInfo2, SetPasswordOptions,
+#  ExpirePasswordOptions, DisplayReloadOptions/DisplayUpdateOptions,
+#  QKeyCode (fork) all present; MouseInfo/query-mice are used by no
+#  restored file; SpiceInfo is only used inside #ifdef CONFIG_SPICE.
+#  Earlier fixes preserved.
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
 index 0000000..f2b7fbe
@@ -15746,8 +15794,9 @@ diff --git a/qapi/pragma.json b/qapi/pragma.json
 index 4bda22d..c05b40e 100755
 --- a/qapi/pragma.json
 +++ b/qapi/pragma.json
-@@ -6,8 +6,10 @@
+@@ -6,8 +6,11 @@
          'block_resize',
++        'client_migrate_info',
          'device_add',
          'device_del',
 +        'expire_password',
@@ -15901,7 +15950,7 @@ index b15321f..c051877 100755
  
  { 'enum': 'QKeyCode',
    'prefix': 'Q_KEY_CODE',
-@@ -126,3 +127,590 @@
+@@ -126,3 +127,666 @@
  
  { 'command': 'query-display-options',
    'returns': 'DisplayOptions' }
@@ -16049,6 +16098,51 @@ index b15321f..c051877 100755
 +#     <- { "return": {} }
 +##
 +{ 'command': 'expire_password', 'boxed': true, 'data': 'ExpirePasswordOptions' }
++##
++# @ImageFormat:
++#
++# Supported image format types.
++#
++# @png: PNG format
++#
++# @ppm: PPM format
++#
++# Since: 7.1
++##
++{ 'enum': 'ImageFormat',
++  'data': ['ppm', 'png'] }
++
++##
++# @screendump:
++#
++# Capture the contents of a screen and write it to a file.
++#
++# @filename: the path of a new file to store the image
++#
++# @device: ID of the display device that should be dumped.  If this
++#     parameter is missing, the primary display will be used.  (Since
++#     2.12)
++#
++# @head: head to use in case the device supports multiple heads.  If
++#     this parameter is missing, head #0 will be used.  Also note that
++#     the head can only be specified in conjunction with the device
++#     ID.  (Since 2.12)
++#
++# @format: image format for screendump.  (default: ppm) (Since 7.1)
++#
++# Since: 0.14
++#
++# .. qmp-example::
++#
++#     -> { "execute": "screendump",
++#          "arguments": { "filename": "/tmp/image" } }
++#     <- { "return": {} }
++##
++{ 'command': 'screendump',
++  'data': {'filename': 'str', '*device': 'str', '*head': 'int',
++           '*format': 'ImageFormat'},
++  'coroutine': true,
++  'if': 'CONFIG_PIXMAN' }
 +
 +##
 +# @VncBasicInfo:
@@ -16492,6 +16586,37 @@ index b15321f..c051877 100755
 +{ 'command': 'display-update',
 +  'data': 'DisplayUpdateOptions',
 +  'boxed' : true }
++
++##
++# @client_migrate_info:
++#
++# Set migration information for remote display.  This makes the server
++# ask the client to automatically reconnect using the new parameters
++# once migration finished successfully.  Only implemented for SPICE.
++#
++# @protocol: must be "spice"
++#
++# @hostname: migration target hostname
++#
++# @port: spice tcp port for plaintext channels
++#
++# @tls-port: spice tcp port for tls-secured channels
++#
++# @cert-subject: server certificate subject
++#
++# Since: 0.14
++#
++# .. qmp-example::
++#
++#     -> { "execute": "client_migrate_info",
++#          "arguments": { "protocol": "spice",
++#                         "hostname": "virt42.lab.kraxel.org",
++#                         "port": 1234 } }
++#     <- { "return": {} }
++##
++{ 'command': 'client_migrate_info',
++  'data': { 'protocol': 'str', 'hostname': 'str', '*port': 'int',
++            '*tls-port': 'int', '*cert-subject': 'str' } }
 diff --git a/qemu-options.hx b/qemu-options.hx
 index 03581f3..96a8216 100755
 --- a/qemu-options.hx
