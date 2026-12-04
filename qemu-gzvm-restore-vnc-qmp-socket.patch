@@ -154,6 +154,26 @@
 #  the fork's monitor/trace-events (identical to upstream). No fix needed.
 #  Earlier fixes preserved (crypto_ss, sockets.json include, all run #7/#8/#9
 #  additions).
+#
+#
+# Run #11 fixes (2026-12-04, ninja compile [444/619] — ui/keymaps.c):
+#  - QEMU_FILE_TYPE_KEYMAP undeclared: the fork's include/qemu/datadir.h
+#    only defines QEMU_FILE_TYPE_BIOS (0); the KEYMAP define was stripped
+#    along with the keymap code. Added #define QEMU_FILE_TYPE_KEYMAP 1
+#    (upstream v10.0.0 line 5). qemu_find_file() itself IS declared in the
+#    fork (datadir.h line 5) and implemented in system/datadir.c, so no
+#    declaration restore was needed.
+#  - The fork's system/datadir.c qemu_find_file() switch also lacks the
+#    KEYMAP case (only BIOS, then default: abort()), so restoring the
+#    define alone would compile but abort at runtime whenever a keymap is
+#    loaded by name. Added the upstream case (subdir = "keymaps/").
+#  Systematic check of the restored ui/ files (same class of problem):
+#  QEMU_FILE_TYPE_KEYMAP is the only QEMU_FILE_TYPE_* value the restored
+#  code uses (ui/keymaps.c, 1 site) and qemu_find_file is the only
+#  qemu_find_file / qemu_get_* call (same site); no other enum values or
+#  datadir helpers are referenced. Upstream v10.0.0 has no other
+#  QEMU_FILE_TYPE_* values (only BIOS and KEYMAP; DTB is a later enum).
+#  Earlier fixes preserved.
 diff --git a/authz/base.c b/authz/base.c
 new file mode 100644
 index 0000000..f2b7fbe
@@ -29644,3 +29664,29 @@ index bc33c4a..e7481c1 100755
 +# clipboard.c
 +clipboard_check_serial(int cur, int recv, bool ok) "cur:%d recv:%d %d"
 +clipboard_reset_serial(void) ""
+diff --git a/include/qemu/datadir.h b/include/qemu/datadir.h
+index ef9815d..8b4ac92 100755
+--- a/include/qemu/datadir.h
++++ b/include/qemu/datadir.h
+@@ -2,6 +2,7 @@
+ #define QEMU_DATADIR_H
+ 
+ #define QEMU_FILE_TYPE_BIOS   0
++#define QEMU_FILE_TYPE_KEYMAP 1
+ char *qemu_find_file(int type, const char *name);
+ void qemu_add_default_firmwarepath(void);
+ void qemu_add_data_dir(char *path);
+diff --git a/system/datadir.c b/system/datadir.c
+index 245018e..e48b95e 100755
+--- a/system/datadir.c
++++ b/system/datadir.c
+@@ -45,6 +45,9 @@ char *qemu_find_file(int type, const char *name)
+     case QEMU_FILE_TYPE_BIOS:
+         subdir = "";
+         break;
++    case QEMU_FILE_TYPE_KEYMAP:
++        subdir = "keymaps/";
++        break;
+     default:
+         abort();
+     }
