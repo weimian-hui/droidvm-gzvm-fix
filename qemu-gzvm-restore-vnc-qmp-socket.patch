@@ -11609,10 +11609,17 @@ index 0000000..2f46cf9
 +    }
 +}
 diff --git a/qapi/char.json b/qapi/char.json
-index 9d3e214..31a8a90 100755
+index 9d3e214..f985e93 100755
 --- a/qapi/char.json
 +++ b/qapi/char.json
-@@ -11,10 +11,26 @@
+@@ -1,4 +1,6 @@
+ 
++{ 'include': 'sockets.json' }
++
+ { 'struct': 'ChardevCommon',
+   'data': { '*logfile': 'str',
+             '*logappend': 'bool' } }
+@@ -11,10 +13,26 @@
    'data': { '*signal': 'bool' },
    'base': 'ChardevCommon' }
  
@@ -11640,7 +11647,7 @@ index 9d3e214..31a8a90 100755
  
  { 'struct': 'ChardevCommonWrapper',
    'data': { 'data': 'ChardevCommon' } }
-@@ -25,9 +41,14 @@
+@@ -25,9 +43,14 @@
  { 'struct': 'ChardevStdioWrapper',
    'data': { 'data': 'ChardevStdio' } }
  
