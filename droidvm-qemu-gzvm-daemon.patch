@@ -20,6 +20,7 @@ diff --git a/vm/qemu_command.cpp b/vm/qemu_command.cpp
          else if (*hypervisor == "GUNYAH") {
              args.push_back("gunyah");
              def_protected = "PROTECTED_WITHOUT_FIRMWARE";
+-        } else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
 +        } else if (*hypervisor == "GENIEZONE") args.push_back("gzvm");
-         } else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
++        else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
          else throw std::invalid_argument("Unsupported hypervisor: " + *hypervisor);
