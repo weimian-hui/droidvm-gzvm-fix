@@ -1,7 +1,8 @@
 diff --git a/vm/qemu_command.cpp b/vm/qemu_command.cpp
+index 10a08be..46bd7fc 100644
 --- a/vm/qemu_command.cpp
 +++ b/vm/qemu_command.cpp
-@@ -187,14 +187,20 @@ struct Builder {
+@@ -187,16 +187,22 @@ struct Builder {
          const auto& name = member(item, "name");
          if (!name.isString()) throw std::invalid_argument("VM name is not a string");
          const auto root = data_dir(host);
@@ -24,3 +25,23 @@ diff --git a/vm/qemu_command.cpp b/vm/qemu_command.cpp
 +        } else if (*hypervisor == "GENIEZONE") args.push_back("gzvm");
 +        else if (*hypervisor == "SOFT") args.push_back("tcg,thread=multi,tb-size=128");
          else throw std::invalid_argument("Unsupported hypervisor: " + *hypervisor);
+         const bool soft = *hypervisor == "SOFT";
+         auto machine = string(item, "machine_type", "virt");
+@@ -274,6 +280,17 @@ QemuLaunch qemu_command(const Json::Value& config, const QemuRun& run, const Boo
+         for (const auto& [path, fd] : run.direct_disk_fds) launch.preserve_fds.push_back(fd);
+     }
+     process_environment(config, host, launch.env);
++    // Android's linker ignores DT_RPATH, so the qemu-gzvm binary cannot find
++    // its libs in usr/gzvm/lib/ via RPATH. Prepend that dir to LD_LIBRARY_PATH
++    // when the GenieZone build is selected.
++    if (auto hv = resolve_hypervisor(config, host, Backend::qemu); hv && *hv == "GENIEZONE") {
++        const auto gzvm_lib = path_join(data_dir(host), "usr", "gzvm", "lib");
++        bool found = false;
++        for (auto& [key, value] : launch.env) {
++            if (key == "LD_LIBRARY_PATH") { value = gzvm_lib + ":" + value; found = true; break; }
++        }
++        if (!found) launch.env.emplace_back("LD_LIBRARY_PATH", gzvm_lib);
++    }
+     return launch;
+ }
+ }
