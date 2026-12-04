@@ -3067,7 +3067,12 @@ index 0000000..c299754
 +))
 +# Random bytes: no gcrypt/gnutls in this build, so use the platform provider
 +# (/dev/urandom / getrandom), matching upstream's no-backend default.
-+util_ss.add(files('random-platform.c'))
++# NOTE: upstream adds this file to util_ss, but in this fork util_ss has
++# already been applied (structured_sources, no .add method) before
++# subdir('crypto') runs, so it goes into crypto_ss instead. libcrypto's
++# objects are extracted into the final link, so util/guest-random.c's
++# reference to qcrypto_random_bytes still resolves.
++crypto_ss.add(files('random-platform.c'))
 diff --git a/crypto/pbkdf-stub.c b/crypto/pbkdf-stub.c
 new file mode 100644
 index 0000000..9f29d0e
