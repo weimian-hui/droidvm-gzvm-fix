@@ -84,8 +84,11 @@ jobs:
           ls -l build/out/qemu-gzvm/
           ls -l build/out/qemu-gzvm/lib/
           file build/out/qemu-gzvm/qemu-system-aarch64
-          # The binary must advertise the gzvm accelerator.
-          strings build/out/qemu-gzvm/qemu-system-aarch64 | grep -m1 -E "^gzvm$"
+          # The binary must contain the gzvm accelerator. QEMU registers it
+          # as "gzvm-accel" / "gzvm-accel-ops" (ACCEL_CLASS_NAME /
+          # ACCEL_OPS_NAME), not as a bare "gzvm" string, so match a
+          # substring, not an exact line.
+          strings build/out/qemu-gzvm/qemu-system-aarch64 | grep -m1 gzvm
 
       - name: Package gzvm QEMU into prebuilt tar.xz
         run: |
