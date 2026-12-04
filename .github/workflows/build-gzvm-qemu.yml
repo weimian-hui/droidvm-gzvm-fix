@@ -13,6 +13,7 @@ on:
     paths:
       - 'droidvm-qemu-gzvm-app.patch'
       - 'droidvm-qemu-gzvm-daemon.patch'
+      - 'qemu-gzvm-restore-vnc-qmp-socket.patch'
       - '.github/workflows/build-gzvm-qemu.yml'
   workflow_dispatch:
 
@@ -75,10 +76,23 @@ jobs:
           set -euo pipefail
           export ANDROID_NDK_ROOT="$HOME/android-ndk-r30-beta2"
           git clone --depth 1 https://github.com/AnyLaySys/qemu-gzvm.git qemu-gzvm
+          # Restore VNC display, QMP, and socket chardev support, which the
+          # fork removed by source deletion (the trimmed binary has no -vnc,
+          # no -qmp, and only mux/null/stdio chardevs). Apply before build.sh;
+          # the patch itself adds -Dvnc=enabled to build.sh's configure args.
+          cd qemu-gzvm
+          git apply "$GITHUB_WORKSPACE/qemu-gzvm-restore-vnc-qmp-socket.patch"
+          echo "--- restore patch applied; spot-check ---"
+          test -f ui/vnc.c
+          test -f chardev/char-socket.c
+          test -f monitor/qmp.c
+          test -f crypto/tlscreds.c
+          test -f authz/base.c
+          test -f io/channel-websock.c
+          grep -q "CONFIG_VNC" meson.build
           # build.sh needs an ALS tree only for the JNI lib output; a dummy
           # directory with app/src/main satisfies its check.
-          mkdir -p als-dummy/app/src/main
-          cd qemu-gzvm
+          mkdir -p "$GITHUB_WORKSPACE/als-dummy/app/src/main"
           alsDir="$GITHUB_WORKSPACE/als-dummy" bash build.sh
           echo "--- qemu-gzvm output ---"
           ls -l build/out/qemu-gzvm/
@@ -89,6 +103,8 @@ jobs:
           # ACCEL_OPS_NAME), not as a bare "gzvm" string, so match a
           # substring, not an exact line.
           strings build/out/qemu-gzvm/qemu-system-aarch64 | grep -m1 gzvm
+          # The restored VNC server must be compiled in.
+          strings build/out/qemu-gzvm/qemu-system-aarch64 | grep -m1 -i "vnc server"
 
       - name: Package gzvm QEMU into prebuilt tar.xz
         run: |
